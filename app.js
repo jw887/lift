@@ -1,0 +1,755 @@
+// Lift — a phone-only progressive overload tracker.
+// All data lives on this device (IndexedDB). Optional sync to your own Google
+// Drive through a Google Apps Script web app (see google-apps-script/Code.gs).
+import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } from './algorithm.js';
+import { LIBRARY } from './library.js';
+
+const APP_VERSION = '1.0.0';
+const LB = 2.20462;
+const $main = document.getElementById('main');
+
+// ───────────────────────── storage (IndexedDB) ─────────────────────────
+let _db;
+function idb() {
+  if (_db) return Promise.resolve(_db);
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('lift-phone', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => { _db = r.result; res(_db); };
+    r.onerror = () => rej(r.error);
+  });
+}
+async function kvGet(k) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const q = db.transaction('kv').objectStore('kv').get(k);
+    q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+  });
+}
+async function kvSet(k, v) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction('kv', 'readwrite');
+    tx.objectStore('kv').put(v, k);
+    tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error);
+  });
+}
+
+// ───────────────────────── state ─────────────────────────
+// S (synced):  exercises, plans, targets, sessions — every record has id + u (updated ms);
+//              deleted records stay as tombstones { id, deleted: true, u } so deletes sync.
+// CFG (this device only): unit, rest, syncUrl, syncKey, lastSync, syncState, syncMsg
+let S, CFG;
+const UI = { tab: 'today', view: null, arg: null, filter: 'all', q: '', recap: null };
+
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+const live = arr => arr.filter(r => !r.deleted);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function localDate(d = new Date()) {
+  const z = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`;
+}
+function fmtDate(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function freshState() {
+  return {
+    exercises: LIBRARY.map(e => ({ id: 'lib-' + slug(e.name), ...e, custom: false, u: 0 })),
+    plans: [], targets: [], sessions: [],
+  };
+}
+
+async function load() {
+  S = (await kvGet('state')) || freshState();
+  CFG = Object.assign({ unit: 'kg', rest: 90, syncUrl: '', syncKey: '', lastSync: 0, syncState: 'off', syncMsg: '', dirty: false },
+    (await kvGet('cfg')) || {});
+  // Library additions in future versions
+  for (const e of LIBRARY) {
+    const id = 'lib-' + slug(e.name);
+    if (!S.exercises.some(x => x.id === id)) S.exercises.push({ id, ...e, custom: false, u: 0 });
+  }
+  if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
+}
+let saveTimer;
+async function save({ sync = true } = {}) {
+  await kvSet('state', S);
+  if (sync) { CFG.dirty = true; scheduleSync(); }
+  await kvSet('cfg', CFG);
+}
+const saveCfg = () => kvSet('cfg', CFG);
+
+function put(coll, rec) {
+  rec.u = Date.now();
+  const arr = S[coll], i = arr.findIndex(r => r.id === rec.id);
+  if (i >= 0) arr[i] = rec; else arr.push(rec);
+  return rec;
+}
+function del(coll, id) { put(coll, { id, deleted: true }); }
+const byId = (coll, id) => S[coll].find(r => r.id === id && !r.deleted);
+const getEx = id => byId('exercises', id);
+const activePlan = () => live(S.plans).filter(p => p.active).sort((a, b) => b.u - a.u)[0] || null;
+const targetKey = (planId, exId) => `${planId}:${exId}`;
+const getTargets = (planId, exId) => byId('targets', targetKey(planId, exId))?.sets || null;
+const setTargets = (planId, exId, sets) => put('targets', { id: targetKey(planId, exId), sets });
+const activeSession = () => live(S.sessions).find(s => s.status === 'active') || null;
+const doneSessions = () => live(S.sessions).filter(s => s.status === 'done').sort((a, b) => (b.end || 0) - (a.end || 0));
+
+// ───────────────────────── units ─────────────────────────
+const toDisp = kg => kg == null ? null : (CFG.unit === 'lb' ? Math.round(kg * LB * 10) / 10 : Math.round(kg * 100) / 100);
+const fromDisp = v => { if (v == null) return null; v = String(v).trim().replace(',', '.'); if (v === '' || isNaN(v)) return null; return CFG.unit === 'lb' ? Number(v) / LB : Number(v); };
+const fmtW = kg => kg == null ? '—' : `${toDisp(kg)}`;
+const U = () => CFG.unit;
+function fmtSet(t, ex) {
+  if (!t) return '—';
+  if (ex?.equip === 'bodyweight') return `${t.reps} reps`;
+  return t.weight == null ? `${t.reps} reps` : `${fmtW(t.weight)} × ${t.reps}`;
+}
+
+// ───────────────────────── progression ─────────────────────────
+function priorSessions(planId, exId, before) {
+  return doneSessions().filter(s => s.planId === planId && s.id !== before?.id
+    && (before?.start == null || (s.end || 0) <= before.start)
+    && s.entries.some(e => e.exId === exId));
+}
+function volumeRatio(entry) {
+  let a = 0, t = 0;
+  for (const s of entry?.sets || []) {
+    if (!s.done) continue;
+    a += (s.weight || 0) * s.reps;
+    if (s.t?.weight > 0) t += s.t.weight * s.t.reps;
+  }
+  return t > 0 ? a / t : null;
+}
+// Same rule as FitnessTrack: two straight beats → fast, two straight shortfalls → slow.
+function tempoInfo(planId, exId, before, repsOnly) {
+  if (repsOnly) return { tempo: 'normal', known: false };
+  const ratios = priorSessions(planId, exId, before).slice(0, 2)
+    .map(s => volumeRatio(s.entries.find(e => e.exId === exId))).filter(r => r != null);
+  if (ratios.length < 2) return { tempo: 'normal', known: false };
+  if (ratios.every(r => r > 1.02)) return { tempo: 'fast', known: true };
+  if (ratios.every(r => r < 0.98)) return { tempo: 'slow', known: true };
+  return { tempo: 'normal', known: true };
+}
+function progressEntry(sess, entry) {
+  const ex = getEx(entry.exId) || entry.snap;
+  const repMin = ex.repMin, repMax = ex.repMax, repsOnly = ex.equip === 'bodyweight';
+  const tempo = tempoInfo(sess.planId, entry.exId, sess, repsOnly).tempo;
+  const prev = priorSessions(sess.planId, entry.exId, sess)[0]?.entries.find(e => e.exId === entry.exId);
+  const setData = entry.sets.map((s, i) => ({
+    set_num: i + 1,
+    target: { weight: s.t.weight, reps: s.t.reps },
+    logged: s.done ? { weight_used: s.weight, reps_done: s.reps, skipped: false } : s.skipped ? { skipped: true } : null,
+    priorFloorMiss: !!(prev?.sets[i]?.done && prev.sets[i].reps < repMin),
+  }));
+  const next = nextExerciseTargets(setData, { repMin, repMax, increment: ex.inc || 2.5, equipment: ex.equip, tempo })
+    .map(n => ({ weight: n.weight ?? null, reps: n.reps }));
+  // Bodyweight escape hatch: every set at the ceiling → add a set (max 6).
+  const anyDone = setData.some(s => s.logged && !s.logged.skipped);
+  if (repsOnly && anyDone && next.length < 6 && setData.every(s => s.logged && (s.logged.skipped || s.logged.reps_done >= repMax)))
+    next.push({ weight: next.at(-1)?.weight ?? null, reps: repMin });
+  return { next, tempo };
+}
+function bestE1rm(entry) {
+  let best = null;
+  for (const s of entry.sets) if (s.done && s.weight > 0) {
+    const e = estimateOneRepMax(s.weight, s.reps);
+    if (e != null && (best == null || e > best)) best = e;
+  }
+  return best;
+}
+function deloadFor(plan) {
+  if (!plan) return null;
+  const exIds = [...new Set(plan.days.flatMap(d => d.items.map(i => i.exId)))];
+  const lifts = exIds.map(id => {
+    const ex = getEx(id); if (!ex) return null;
+    const t = tempoInfo(plan.id, id, null, ex.equip === 'bodyweight');
+    return { name: ex.name, ...t };
+  }).filter(Boolean);
+  return deloadAdvice(lifts);
+}
+
+// ───────────────────────── session flow ─────────────────────────
+function startSession(plan, day) {
+  const entries = day.items.map(item => {
+    const ex = getEx(item.exId); if (!ex) return null;
+    const tg = getTargets(plan.id, item.exId) || [];
+    const n = item.sets;
+    const sets = [];
+    for (let i = 0; i < n; i++) {
+      const t = tg[i] || tg.at(-1) || { weight: null, reps: ex.repMin };
+      sets.push({ t: { ...t }, weight: ex.equip === 'bodyweight' ? (t.weight ?? 0) : t.weight, reps: t.reps, done: false, skipped: false });
+    }
+    return { exId: ex.id, name: ex.name, snap: { equip: ex.equip, repMin: ex.repMin, repMax: ex.repMax, inc: ex.inc }, sets };
+  }).filter(Boolean);
+  put('sessions', { id: uid(), planId: plan.id, planName: plan.name, dayId: day.id, dayName: day.name,
+    date: localDate(), start: Date.now(), end: null, status: 'active', entries });
+  save(); go('today');
+}
+function finishSession(sess) {
+  const prior = doneSessions();
+  const recap = [];
+  const plan = byId('plans', sess.planId);
+  for (const entry of sess.entries) {
+    const ex = getEx(entry.exId) || entry.snap;
+    const { next, tempo } = progressEntry(sess, entry);
+    const anyLogged = entry.sets.some(s => s.done);
+    if (anyLogged) {
+      setTargets(sess.planId, entry.exId, next);
+      // keep the plan's set count in step with an added bodyweight set
+      if (plan) for (const d of plan.days) for (const it of d.items)
+        if (it.exId === entry.exId && next.length > it.sets) it.sets = next.length;
+    }
+    const e1 = bestE1rm(entry);
+    let pr = false;
+    if (e1 != null) {
+      const before = prior.flatMap(s => s.entries.filter(e => e.exId === entry.exId)).map(bestE1rm).filter(v => v != null);
+      pr = before.length > 0 && e1 > Math.max(...before);
+    }
+    recap.push({ name: entry.name, ex, sets: entry.sets, next: anyLogged ? next : null, tempo, pr, e1 });
+  }
+  if (plan) put('plans', plan);
+  sess.status = 'done'; sess.end = Date.now();
+  put('sessions', sess);
+  save();
+  UI.recap = { sess: sess.id, items: recap };
+  stopTimer();
+  go('today', 'recap');
+  syncNow();
+}
+
+// ───────────────────────── rest timer ─────────────────────────
+let timerInt = null, timerEnd = 0;
+const $timer = document.getElementById('timer');
+function startTimer() {
+  if (!CFG.rest) return;
+  timerEnd = Date.now() + CFG.rest * 1000;
+  clearInterval(timerInt);
+  const tick = () => {
+    const left = Math.round((timerEnd - Date.now()) / 1000);
+    $timer.hidden = false;
+    $timer.classList.toggle('over', left <= 0);
+    $timer.textContent = left > 0 ? `Rest ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}  ✕` : `Rest done — go!  ✕`;
+    if (left < -60) stopTimer();
+  };
+  tick(); timerInt = setInterval(tick, 500);
+}
+function stopTimer() { clearInterval(timerInt); $timer.hidden = true; }
+$timer.onclick = stopTimer;
+
+// ───────────────────────── rendering ─────────────────────────
+function go(tab, view = null, arg = null) {
+  UI.tab = tab; UI.view = view; UI.arg = arg;
+  render(); window.scrollTo(0, 0);
+}
+function render() {
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === UI.tab));
+  const views = { today: renderToday, plans: renderPlans, history: renderHistory, settings: renderSettings };
+  $main.innerHTML = views[UI.tab]();
+  renderSyncPill();
+}
+
+function renderToday() {
+  if (UI.view === 'recap' && UI.recap) return renderRecap();
+  const sess = activeSession();
+  if (sess) return renderSession(sess);
+  const plan = activePlan();
+  setTitle('Workout');
+  if (!plan) return `<div class="empty"><p>No active plan yet.</p>
+    <button class="primary" data-action="new-plan">Create a plan</button>
+    <p class="small">or <button class="ghost" data-action="template">start from a template</button></p></div>`;
+  // Suggest the day after the most recently completed one
+  const last = doneSessions().find(s => s.planId === plan.id);
+  const idx = last ? plan.days.findIndex(d => d.id === last.dayId) : -1;
+  const next = plan.days.length ? plan.days[(idx + 1) % plan.days.length] : null;
+  const dl = deloadFor(plan);
+  return `
+    <p class="muted small">Active plan</p><h2 style="margin-top:0">${esc(plan.name)}</h2>
+    ${dl?.suggest ? `<div class="banner">⚠️ ${dl.slow} of ${dl.judged} lifts have come up short two sessions running (${esc(dl.slow_lifts.join(', '))}). Consider a lighter deload week.</div>` : ''}
+    ${plan.days.length === 0 ? `<div class="empty">This plan has no days. <button class="ghost" data-action="edit-plan" data-id="${plan.id}">Edit plan</button></div>` : ''}
+    ${plan.days.map(d => {
+      const lastDone = doneSessions().find(s => s.planId === plan.id && s.dayId === d.id);
+      return `<div class="card">
+        <div class="row between"><h3>${esc(d.name)}</h3>${d === next ? '<span class="badge">Up next</span>' : ''}</div>
+        <p class="muted small">${d.items.map(i => esc(getEx(i.exId)?.name || '?')).join(' · ') || 'No exercises'}</p>
+        <div class="row between"><span class="muted small">${lastDone ? 'Last: ' + fmtDate(lastDone.date) : 'Not done yet'}</span>
+        <button class="${d === next ? 'primary' : ''}" data-action="start" data-day="${d.id}" ${d.items.length ? '' : 'disabled'}>Start</button></div>
+      </div>`;
+    }).join('')}`;
+}
+
+function renderSession(sess) {
+  setTitle(sess.dayName);
+  const mins = Math.round((Date.now() - sess.start) / 60000);
+  return `<p class="muted small">${esc(sess.planName)} · started ${mins} min ago · weights in ${U()}</p>
+  ${sess.entries.map((e, ei) => {
+    const ex = getEx(e.exId) || e.snap;
+    const bw = ex.equip === 'bodyweight';
+    const prev = priorSessions(sess.planId, e.exId, sess)[0]?.entries.find(x => x.exId === e.exId);
+    const prevTxt = prev ? prev.sets.filter(s => s.done).map(s => fmtSet({ weight: s.weight, reps: s.reps }, ex)).join(', ') : '';
+    return `<div class="card">
+      <div class="row between"><h3>${esc(e.name)}</h3><span class="badge">${ex.repMin}–${ex.repMax} reps</span></div>
+      ${prevTxt ? `<p class="muted small" style="margin:4px 0 0">Last time: ${prevTxt}</p>` : ''}
+      ${e.sets.map((s, si) => {
+        const g = s.done ? setPerformance(s.t.reps, s.reps) : null;
+        const glyph = g === 'up' ? '<b class="glyph-up">▲</b>' : g === 'met' ? '<b class="glyph-met">=</b>' : g === 'down' ? '<b class="glyph-down">▼</b>' : '';
+        if (s.done || s.skipped) return `<div class="set ${s.done ? 'done' : 'skipped'}">
+          <div class="n">${si + 1}</div>
+          <div>${s.skipped ? '<span class="muted">Skipped</span>' : `<b>${bw ? '' : fmtW(s.weight) + ' ' + U() + ' × '}${s.reps}</b> ${glyph}`}
+            <div class="target">target ${fmtSet(s.t, ex)}</div></div>
+          <button class="ghost sm" data-action="undo-set" data-e="${ei}" data-s="${si}">Edit</button></div>`;
+        return `<div class="set"><div class="n">${si + 1}</div>
+          <div><div class="inputs">
+            ${bw ? '' : `<input class="num" inputmode="decimal" data-field="weight" data-e="${ei}" data-s="${si}" value="${s.weight == null ? '' : toDisp(s.weight)}" placeholder="${U()}"><span class="x">×</span>`}
+            <input class="num" inputmode="numeric" data-field="reps" data-e="${ei}" data-s="${si}" value="${s.reps ?? ''}" placeholder="reps">
+          </div><div class="target">target ${fmtSet(s.t, ex)}</div></div>
+          <div class="row"><button class="ghost sm" data-action="skip-set" data-e="${ei}" data-s="${si}">Skip</button>
+          <button class="good sm" data-action="log-set" data-e="${ei}" data-s="${si}">✓</button></div></div>`;
+      }).join('')}
+    </div>`;
+  }).join('')}
+  <button class="primary block" data-action="finish">Finish workout</button>
+  <button class="danger block" data-action="discard">Discard workout</button>`;
+}
+
+function renderRecap() {
+  setTitle('Workout done 💪');
+  return `<p class="muted">Next session's targets were set automatically from what you logged.</p>
+  ${UI.recap.items.map(r => `<div class="card">
+    <div class="row between"><h3>${esc(r.name)}</h3><span>${r.pr ? '<span class="badge good">🏆 PR</span> ' : ''}${r.tempo !== 'normal' ? `<span class="badge ${r.tempo === 'slow' ? 'warn' : 'good'}">pace: ${r.tempo}</span>` : ''}</span></div>
+    <p class="small" style="margin:6px 0">${r.sets.map(s => {
+      if (s.skipped || !s.done) return '<span class="muted">skip</span>';
+      const g = setPerformance(s.t.reps, s.reps);
+      return `${fmtSet({ weight: s.weight, reps: s.reps }, r.ex)} <span class="glyph-${g}">${g === 'up' ? '▲' : g === 'met' ? '=' : '▼'}</span>`;
+    }).join(' · ')}</p>
+    <p class="small muted" style="margin:0">${r.next ? 'Next: ' + r.next.map(t => fmtSet(t, r.ex)).join(' · ') : 'Not logged — targets unchanged'}</p>
+  </div>`).join('')}
+  <button class="primary block" data-action="recap-done">Done</button>`;
+}
+
+function renderPlans() {
+  if (UI.view === 'plan') return renderPlanEditor(byId('plans', UI.arg));
+  if (UI.view === 'pick') return renderPicker();
+  if (UI.view === 'exedit') return renderExEdit();
+  setTitle('Plans');
+  const plans = live(S.plans);
+  return `${plans.length ? '' : '<div class="empty">No plans yet.</div>'}
+  ${plans.map(p => `<div class="card"><div class="row between">
+      <div class="grow" data-action="edit-plan" data-id="${p.id}"><h3>${esc(p.name)}</h3>
+      <span class="muted small">${p.days.length} day${p.days.length === 1 ? '' : 's'} · ${p.days.reduce((n, d) => n + d.items.length, 0)} exercises</span></div>
+      ${p.active ? '<span class="badge good">Active</span>' : `<button class="sm" data-action="activate" data-id="${p.id}">Make active</button>`}
+    </div></div>`).join('')}
+  <button class="primary block" data-action="new-plan">+ New plan</button>
+  <button class="block" data-action="template">+ From template (3-day full body)</button>
+  <button class="block" data-action="exercises">Exercise library</button>`;
+}
+
+function renderPlanEditor(p) {
+  if (!p) { UI.view = null; return renderPlans(); }
+  setTitle('Edit plan');
+  return `<button class="ghost" data-action="back-plans">‹ Plans</button>
+  <div class="row between"><h2>${esc(p.name)}</h2><button class="ghost sm" data-action="rename-plan" data-id="${p.id}">Rename</button></div>
+  ${p.active ? '' : `<button class="sm" data-action="activate" data-id="${p.id}">Make active</button>`}
+  ${p.days.map((d, di) => `<div class="card">
+    <div class="row between"><h3>${esc(d.name)}</h3><span>
+      <button class="ghost sm" data-action="rename-day" data-d="${di}">Rename</button>
+      <button class="ghost sm" data-action="del-day" data-d="${di}">Delete</button></span></div>
+    ${d.items.map((it, ii) => {
+      const ex = getEx(it.exId);
+      const tg = getTargets(p.id, it.exId);
+      return `<div class="list-item">
+        <div class="grow"><div>${esc(ex?.name || 'Deleted exercise')}</div>
+          <div class="muted small">${tg ? 'next: ' + fmtSet(tg[0], ex) : 'no starting weight'} · ${ex?.repMin}–${ex?.repMax} reps
+            <button class="ghost sm" data-action="set-start" data-d="${di}" data-i="${ii}">${ex?.equip === 'bodyweight' ? '' : 'set weight'}</button></div></div>
+        <div class="stepper"><button data-action="sets-" data-d="${di}" data-i="${ii}">−</button><span>${it.sets}×</span><button data-action="sets+" data-d="${di}" data-i="${ii}">+</button></div>
+        <div style="display:flex;flex-direction:column"><button class="ghost sm" data-action="up" data-d="${di}" data-i="${ii}">↑</button>
+        <button class="ghost sm" data-action="rm-item" data-d="${di}" data-i="${ii}">✕</button></div>
+      </div>`;
+    }).join('')}
+    <button class="block sm" data-action="add-ex" data-d="${di}">+ Add exercise</button>
+  </div>`).join('')}
+  <button class="primary block" data-action="add-day">+ Add day</button>
+  <button class="danger block" data-action="del-plan" data-id="${p.id}">Delete plan</button>`;
+}
+
+const MUSCLES = ['all', 'chest', 'back', 'shoulders', 'biceps', 'triceps', 'legs', 'core'];
+function renderPicker() {
+  const picking = !!UI.arg;
+  setTitle(picking ? 'Add exercise' : 'Exercises');
+  const q = UI.q.toLowerCase();
+  const list = live(S.exercises).filter(e => (UI.filter === 'all' || e.muscle === UI.filter) && e.name.toLowerCase().includes(q))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return `<button class="ghost" data-action="${picking ? 'back-plan' : 'back-plans'}">‹ Back</button>
+  <input id="search" placeholder="Search exercises" value="${esc(UI.q)}" autocomplete="off">
+  <div class="chips">${MUSCLES.map(m => `<button class="${UI.filter === m ? 'on' : ''}" data-action="filter" data-m="${m}">${m}</button>`).join('')}</div>
+  <div class="card" id="exlist">${list.map(e => `<div class="list-item">
+    <div class="grow" ${picking ? `data-action="pick" data-id="${e.id}"` : ''}><div>${esc(e.name)}${e.custom ? ' <span class="badge">custom</span>' : ''}</div>
+    <div class="muted small">${e.muscle} · ${e.equip} · ${e.repMin}–${e.repMax} reps${e.equip === 'bodyweight' ? '' : ` · +${fmtW(e.inc)} ${U()}`}</div></div>
+    ${picking ? `<button class="primary sm" data-action="pick" data-id="${e.id}">Add</button>` : ''}
+    <button class="ghost sm" data-action="edit-ex" data-id="${e.id}">✎</button></div>`).join('') || '<p class="muted">No matches.</p>'}</div>
+  <button class="block" data-action="new-ex">+ Custom exercise</button>`;
+}
+
+function renderExEdit() {
+  const e = UI.arg2 ? getEx(UI.arg2) : { name: '', muscle: 'chest', equip: 'dumbbell', inc: 1, repMin: 8, repMax: 12, custom: true };
+  setTitle(UI.arg2 ? 'Edit exercise' : 'New exercise');
+  const opt = (list, v) => list.map(x => `<option ${x === v ? 'selected' : ''}>${x}</option>`).join('');
+  return `<button class="ghost" data-action="back-pick">‹ Back</button>
+  <div class="card">
+    <label>Name</label><input id="f-name" value="${esc(e.name)}" ${e.custom ? '' : 'disabled'}>
+    <label>Muscle group</label><select id="f-muscle">${opt(MUSCLES.slice(1), e.muscle)}</select>
+    <label>Equipment</label><select id="f-equip">${opt(['barbell', 'dumbbell', 'cable', 'machine', 'bodyweight'], e.equip)}</select>
+    <div class="row"><div class="grow"><label>Rep range min</label><input id="f-min" inputmode="numeric" value="${e.repMin}"></div>
+    <div class="grow"><label>Rep range max</label><input id="f-max" inputmode="numeric" value="${e.repMax}"></div></div>
+    <label>Weight increment (${U()})</label><input id="f-inc" inputmode="decimal" value="${toDisp(e.inc)}">
+    <p class="muted small">When every rep of a set hits the max, the weight goes up by this step (capped at 10% of the working weight) and reps reset to the min.</p>
+  </div>
+  <button class="primary block" data-action="save-ex">Save</button>
+  ${UI.arg2 && e.custom ? `<button class="danger block" data-action="del-ex">Delete exercise</button>` : ''}`;
+}
+
+function renderHistory() {
+  if (UI.view === 'session') return renderSessionDetail(byId('sessions', UI.arg));
+  if (UI.view === 'exchart') return renderExChart(UI.arg);
+  setTitle('History');
+  const ss = doneSessions();
+  if (!ss.length) return '<div class="empty">No workouts logged yet.</div>';
+  const exIds = [...new Set(ss.flatMap(s => s.entries.filter(e => e.sets.some(x => x.done)).map(e => e.exId)))];
+  return `<div class="chips">${['sessions', 'exercises'].map(m => `<button class="${(UI.filter2 || 'sessions') === m ? 'on' : ''}" data-action="hfilter" data-m="${m}">${m}</button>`).join('')}</div>
+  ${(UI.filter2 || 'sessions') === 'sessions'
+    ? `<div class="card">${ss.map(s => {
+        const vol = s.entries.reduce((n, e) => n + e.sets.reduce((m, x) => m + (x.done ? (x.weight || 0) * x.reps : 0), 0), 0);
+        const sets = s.entries.reduce((n, e) => n + e.sets.filter(x => x.done).length, 0);
+        return `<div class="list-item" data-action="open-session" data-id="${s.id}"><div class="grow">
+          <div><b>${esc(s.dayName)}</b> <span class="muted small">${esc(s.planName)}</span></div>
+          <div class="muted small">${fmtDate(s.date)} · ${sets} sets · ${Math.round(toDisp(vol))} ${U()} volume</div></div><span class="muted">›</span></div>`;
+      }).join('')}</div>`
+    : `<div class="card">${exIds.map(id => `<div class="list-item" data-action="open-ex" data-id="${id}"><div class="grow">${esc(getEx(id)?.name || ss.flatMap(s => s.entries).find(e => e.exId === id)?.name)}</div><span class="muted">›</span></div>`).join('')}</div>`}`;
+}
+
+function renderSessionDetail(s) {
+  if (!s) { UI.view = null; return renderHistory(); }
+  setTitle(s.dayName);
+  return `<button class="ghost" data-action="back-history">‹ History</button>
+  <p class="muted">${esc(s.planName)} · ${fmtDate(s.date)} · ${Math.round(((s.end || s.start) - s.start) / 60000)} min</p>
+  ${s.entries.map(e => {
+    const ex = getEx(e.exId) || e.snap;
+    return `<div class="card"><h3>${esc(e.name)}</h3><p class="small" style="margin:6px 0 0">${e.sets.map(x => x.done ? fmtSet({ weight: x.weight, reps: x.reps }, ex) : '<span class="muted">skip</span>').join(' · ')}</p></div>`;
+  }).join('')}
+  <button class="danger block" data-action="del-session" data-id="${s.id}">Delete this workout</button>`;
+}
+
+function renderExChart(exId) {
+  const ex = getEx(exId) || {};
+  const pts = doneSessions().slice().reverse().map(s => {
+    const e = s.entries.find(x => x.exId === exId);
+    if (!e || !e.sets.some(x => x.done)) return null;
+    const bw = (ex.equip || e.snap?.equip) === 'bodyweight';
+    const val = bw ? Math.max(...e.sets.filter(x => x.done).map(x => x.reps)) : bestE1rm(e);
+    const top = Math.max(...e.sets.filter(x => x.done).map(x => x.weight || 0));
+    return val == null ? null : { date: s.date, val: bw ? val : toDisp(val), top: toDisp(top), sets: e.sets };
+  }).filter(Boolean);
+  const bw = ex.equip === 'bodyweight';
+  setTitle(ex.name || 'Exercise');
+  return `<button class="ghost" data-action="back-history">‹ History</button>
+  <h2>${esc(ex.name)}</h2><p class="muted small">${bw ? 'Best set (reps)' : `Estimated 1-rep max (${U()}, Epley)`}</p>
+  ${lineChart(pts.map(p => p.val))}
+  <div class="card">${pts.slice().reverse().map(p => `<div class="list-item"><div class="grow">${fmtDate(p.date)}<div class="muted small">${p.sets.filter(x => x.done).map(x => fmtSet({ weight: x.weight, reps: x.reps }, ex)).join(' · ')}</div></div><b>${p.val}</b></div>`).join('')}</div>`;
+}
+function lineChart(vals) {
+  if (vals.length < 2) return '<p class="muted small">Log this exercise at least twice to see a trend.</p>';
+  const W = 320, H = 150, P = 24, min = Math.min(...vals), max = Math.max(...vals), span = (max - min) || 1;
+  const xy = vals.map((v, i) => [P + i * (W - 2 * P) / (vals.length - 1), H - P - (v - min) / span * (H - 2 * P)]);
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}">
+    <polyline fill="none" stroke="#4f8cff" stroke-width="2.5" points="${xy.map(p => p.join(',')).join(' ')}"/>
+    ${xy.map(p => `<circle cx="${p[0]}" cy="${p[1]}" r="3" fill="#4f8cff"/>`).join('')}
+    <text x="6" y="16" fill="#9aa3b2" font-size="11">${max}</text><text x="6" y="${H - 6}" fill="#9aa3b2" font-size="11">${min}</text></svg>`;
+}
+
+function renderSettings() {
+  setTitle('Settings');
+  const last = CFG.lastSync ? new Date(CFG.lastSync).toLocaleString() : 'never';
+  return `<div class="card"><h3>Units & timer</h3>
+    <div class="chips">${['kg', 'lb'].map(u => `<button class="${CFG.unit === u ? 'on' : ''}" data-action="unit" data-u="${u}">${u}</button>`).join('')}</div>
+    <label>Rest timer after each set (seconds, 0 = off)</label><input id="rest" inputmode="numeric" value="${CFG.rest}">
+  </div>
+  <div class="card"><h3>Google Drive sync</h3>
+    <p class="muted small">Paste the web app URL and key from your Google Apps Script (see the setup guide). Your data is saved as a file in your own Google Drive, with daily backup copies.</p>
+    <label>Web app URL</label><input id="syncUrl" value="${esc(CFG.syncUrl)}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" autocapitalize="off">
+    <label>Sync key</label><input id="syncKey" value="${esc(CFG.syncKey)}" autocomplete="off" autocapitalize="off">
+    <button class="primary block" data-action="save-sync">Save & sync now</button>
+    <p class="small ${CFG.syncState === 'err' ? 'glyph-down' : 'muted'}">Last sync: ${last}${CFG.syncMsg ? ' — ' + esc(CFG.syncMsg) : ''}</p>
+    ${CFG.syncUrl ? '<button class="ghost sm" data-action="restore-drive">Replace this phone\'s data with the Drive copy…</button>' : ''}
+  </div>
+  <div class="card"><h3>Backup file</h3>
+    <p class="muted small">A full copy of your data you can save to Files or iCloud Drive.</p>
+    <button class="block" data-action="export">Export backup</button>
+    <button class="block" data-action="import">Import backup…</button>
+    <input type="file" id="importFile" accept="application/json,.json" hidden>
+  </div>
+  <div class="card"><h3>About</h3>
+    <p class="muted small">Lift ${APP_VERSION}. Progression algorithm from <a href="https://github.com/Gman0909/FitnessTrack" style="color:var(--accent)">FitnessTrack</a> by Giuliano Maciocci (MIT License). Data stays on this phone unless you set up Google Drive sync.</p>
+    <p class="muted small" id="persist"></p>
+  </div>
+  <button class="danger block" data-action="wipe">Erase all data on this phone</button>`;
+}
+function setTitle(t) { document.getElementById('title').textContent = t; }
+
+// ───────────────────────── templates ─────────────────────────
+function makeTemplate() {
+  const L = n => 'lib-' + slug(n);
+  const day = (name, items) => ({ id: uid(), name, items: items.map(([n, sets]) => ({ id: uid(), exId: L(n), sets })) });
+  return { id: uid(), name: 'Full body 3-day', active: false, days: [
+    day('Day A', [['Squat', 3], ['Bench Press', 3], ['Barbell Row', 3], ['Lateral Raise', 2], ['Dumbbell Curl', 2]]),
+    day('Day B', [['Romanian Deadlift', 3], ['Overhead Press', 3], ['Lat Pulldown', 3], ['Tricep Pushdown', 2], ['Plank', 2]]),
+    day('Day C', [['Leg Press', 3], ['Incline Dumbbell Press', 3], ['Seated Cable Row', 3], ['Face Pull', 2], ['Hammer Curl', 2]]),
+  ] };
+}
+function activate(id) {
+  for (const p of live(S.plans)) if (!!p.active !== (p.id === id)) { p.active = p.id === id; put('plans', p); }
+}
+
+// ───────────────────────── backup ─────────────────────────
+async function exportBackup() {
+  const blob = new Blob([JSON.stringify({ app: 'lift', version: APP_VERSION, exported: new Date().toISOString(), data: S }, null, 1)], { type: 'application/json' });
+  const name = `lift-backup-${localDate()}.json`;
+  const file = new File([blob], name, { type: 'application/json' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+function validState(d) { return d && Array.isArray(d.exercises) && Array.isArray(d.plans) && Array.isArray(d.sessions) && Array.isArray(d.targets); }
+
+// ───────────────────────── Google Drive sync ─────────────────────────
+function mergeColl(a = [], b = []) {
+  const m = new Map();
+  for (const r of [...a, ...b]) { const c = m.get(r.id); if (!c || (r.u || 0) > (c.u || 0)) m.set(r.id, r); }
+  return [...m.values()];
+}
+function mergeState(a, b) {
+  if (!validState(b)) return a;
+  return { exercises: mergeColl(a.exercises, b.exercises), plans: mergeColl(a.plans, b.plans),
+    targets: mergeColl(a.targets, b.targets), sessions: mergeColl(a.sessions, b.sessions) };
+}
+async function callScript(body) {
+  const r = await fetch(CFG.syncUrl, { method: 'POST', body: JSON.stringify({ key: CFG.syncKey, ...body }), redirect: 'follow' });
+  const txt = await r.text();
+  let j; try { j = JSON.parse(txt); } catch { throw new Error('Unexpected reply — check the URL and that the script is deployed with access "Anyone"'); }
+  if (!j.ok) throw new Error(j.error || 'Sync failed');
+  return j;
+}
+let syncing = false, syncTimer;
+function scheduleSync() { clearTimeout(syncTimer); if (CFG.syncUrl) syncTimer = setTimeout(syncNow, 8000); renderSyncPill(); }
+async function syncNow() {
+  if (!CFG.syncUrl || !CFG.syncKey || syncing) return;
+  if (!navigator.onLine) { CFG.syncState = 'pend'; CFG.syncMsg = 'offline — will sync later'; renderSyncPill(); return; }
+  syncing = true; CFG.syncState = 'busy'; renderSyncPill();
+  try {
+    const pulled = await callScript({ action: 'pull' });
+    const merged = pulled.data ? mergeState(S, pulled.data) : S;
+    await callScript({ action: 'push', data: merged });
+    // keep any edits made while the network calls were in flight
+    S = mergeState(merged, S);
+    CFG.dirty = false; CFG.lastSync = Date.now(); CFG.syncState = 'ok'; CFG.syncMsg = '';
+    await kvSet('state', S);
+  } catch (e) {
+    CFG.syncState = 'err'; CFG.syncMsg = e.message || String(e);
+  } finally {
+    syncing = false; await saveCfg();
+    if (!document.activeElement?.matches?.('input')) render(); else renderSyncPill();
+  }
+}
+function renderSyncPill() {
+  const el = document.getElementById('syncPill');
+  if (!CFG.syncUrl) { el.hidden = true; return; }
+  el.hidden = false;
+  const st = syncing ? 'busy' : CFG.syncState === 'err' ? 'err' : CFG.dirty ? 'pend' : 'ok';
+  el.className = 'pill ' + ({ ok: 'ok', err: 'err', pend: 'pend', busy: 'pend' }[st]);
+  el.textContent = { ok: '☁︎ Synced', err: '☁︎ Sync error', pend: '☁︎ Not synced', busy: '☁︎ Syncing…' }[st];
+}
+
+// ───────────────────────── events ─────────────────────────
+function curPlan() { return byId('plans', UI.view === 'plan' ? UI.arg : UI.planCtx); }
+
+document.getElementById('tabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-tab]'); if (!b) return;
+  UI.filter = 'all'; UI.q = '';
+  go(b.dataset.tab);
+});
+
+$main.addEventListener('input', e => {
+  const t = e.target;
+  if (t.id === 'search') {
+    UI.q = t.value;
+    const pos = t.selectionStart;
+    render();
+    const s = document.getElementById('search'); s.focus(); s.setSelectionRange(pos, pos);
+  }
+});
+$main.addEventListener('change', async e => {
+  const t = e.target;
+  if (t.dataset.field) {
+    const sess = activeSession(); if (!sess) return;
+    const set = sess.entries[+t.dataset.e].sets[+t.dataset.s];
+    if (t.dataset.field === 'weight') set.weight = fromDisp(t.value);
+    else set.reps = t.value === '' ? null : parseInt(t.value, 10);
+    put('sessions', sess); save({ sync: false });
+  } else if (t.id === 'rest') { CFG.rest = Math.max(0, parseInt(t.value, 10) || 0); saveCfg(); }
+  else if (t.id === 'importFile' && t.files[0]) {
+    try {
+      const j = JSON.parse(await t.files[0].text());
+      const d = j.data || j;
+      if (!validState(d)) throw new Error('Not a Lift backup file');
+      if (!confirm('Merge this backup into the data on this phone? (Newer edits win; nothing is lost.)')) return;
+      S = mergeState(S, d); await save(); alert('Backup imported.'); render();
+    } catch (err) { alert('Import failed: ' + err.message); }
+  }
+});
+
+$main.addEventListener('click', async e => {
+  const el = e.target.closest('[data-action]'); if (!el) return;
+  const a = el.dataset.action, d = el.dataset;
+  const sess = activeSession();
+  const plan = curPlan();
+  switch (a) {
+    // workout
+    case 'start': {
+      const p = activePlan(); startSession(p, p.days.find(x => x.id === d.day)); break;
+    }
+    case 'log-set': {
+      const ent = sess.entries[+d.e], s = ent.sets[+d.s];
+      const card = el.closest('.set');
+      const wIn = card.querySelector('[data-field=weight]'), rIn = card.querySelector('[data-field=reps]');
+      const bw = (getEx(ent.exId) || ent.snap).equip === 'bodyweight';
+      if (wIn) s.weight = fromDisp(wIn.value);
+      s.reps = rIn.value === '' ? null : parseInt(rIn.value, 10);
+      if (!(s.reps >= 0)) { alert('Enter the reps you did.'); return; }
+      if (!bw && !(s.weight > 0)) { alert('Enter the weight you used.'); return; }
+      s.done = true; s.skipped = false;
+      // carry the weight you actually used into the next untouched set
+      const nx = ent.sets[+d.s + 1];
+      if (nx && !nx.done && !nx.skipped && !bw && s.weight !== s.t.weight) nx.weight = s.weight;
+      put('sessions', sess); save({ sync: false }); startTimer(); render(); break;
+    }
+    case 'skip-set': { const s = sess.entries[+d.e].sets[+d.s]; s.skipped = true; s.done = false; put('sessions', sess); save({ sync: false }); render(); break; }
+    case 'undo-set': { const s = sess.entries[+d.e].sets[+d.s]; s.done = false; s.skipped = false; put('sessions', sess); save({ sync: false }); render(); break; }
+    case 'finish': {
+      const open = sess.entries.flatMap(x => x.sets).filter(s => !s.done && !s.skipped).length;
+      if (open && !confirm(`${open} set(s) not logged — they'll count as skipped. Finish anyway?`)) return;
+      finishSession(sess); break;
+    }
+    case 'discard': if (confirm('Discard this workout? Nothing from it will be saved.')) { del('sessions', sess.id); save(); stopTimer(); go('today'); } break;
+    case 'recap-done': UI.recap = null; go('today'); break;
+
+    // plans
+    case 'new-plan': {
+      const name = prompt('Plan name', 'My plan'); if (!name) return;
+      const p = put('plans', { id: uid(), name: name.trim(), active: !activePlan(), days: [{ id: uid(), name: 'Day 1', items: [] }] });
+      save(); go('plans', 'plan', p.id); break;
+    }
+    case 'template': { const p = put('plans', makeTemplate()); if (!activePlan()) activate(p.id); save(); go('plans', 'plan', p.id); break; }
+    case 'edit-plan': go('plans', 'plan', d.id); break;
+    case 'activate': activate(d.id); save(); render(); break;
+    case 'rename-plan': { const n = prompt('Plan name', plan.name); if (n) { plan.name = n.trim(); put('plans', plan); save(); render(); } break; }
+    case 'del-plan': if (confirm(`Delete plan "${plan.name}"? Logged workouts stay in History.`)) { del('plans', plan.id); save(); go('plans'); } break;
+    case 'add-day': { const n = prompt('Day name', `Day ${plan.days.length + 1}`); if (n) { plan.days.push({ id: uid(), name: n.trim(), items: [] }); put('plans', plan); save(); render(); } break; }
+    case 'rename-day': { const day = plan.days[+d.d]; const n = prompt('Day name', day.name); if (n) { day.name = n.trim(); put('plans', plan); save(); render(); } break; }
+    case 'del-day': if (confirm(`Delete ${plan.days[+d.d].name}?`)) { plan.days.splice(+d.d, 1); put('plans', plan); save(); render(); } break;
+    case 'sets-': case 'sets+': {
+      const it = plan.days[+d.d].items[+d.i];
+      it.sets = Math.max(1, Math.min(10, it.sets + (a === 'sets+' ? 1 : -1)));
+      const tg = getTargets(plan.id, it.exId);
+      if (tg && tg.length > it.sets) setTargets(plan.id, it.exId, tg.slice(0, it.sets));
+      put('plans', plan); save(); render(); break;
+    }
+    case 'up': { const items = plan.days[+d.d].items, i = +d.i; if (i > 0) { [items[i - 1], items[i]] = [items[i], items[i - 1]]; put('plans', plan); save(); render(); } break; }
+    case 'rm-item': plan.days[+d.d].items.splice(+d.i, 1); put('plans', plan); save(); render(); break;
+    case 'set-start': {
+      const it = plan.days[+d.d].items[+d.i], ex = getEx(it.exId);
+      const cur = getTargets(plan.id, it.exId)?.[0];
+      const v = prompt(`Working weight for ${ex.name} (${U()}) — applies to all ${it.sets} sets`, cur?.weight != null ? toDisp(cur.weight) : '');
+      if (v == null) return;
+      const kg = fromDisp(v.replace(',', '.'));
+      if (!(kg > 0)) { alert('Enter a number.'); return; }
+      const r = prompt(`Target reps (rep range ${ex.repMin}–${ex.repMax})`, cur?.reps ?? ex.repMin);
+      const reps = Math.max(1, parseInt(r, 10) || ex.repMin);
+      setTargets(plan.id, it.exId, Array.from({ length: it.sets }, () => ({ weight: kg, reps })));
+      save(); render(); break;
+    }
+    case 'add-ex': UI.planCtx = plan.id; UI.dayCtx = +d.d; UI.filter = 'all'; UI.q = ''; go('plans', 'pick', true); break;
+    case 'back-plan': go('plans', 'plan', UI.planCtx); break;
+    case 'back-plans': go('plans'); break;
+    case 'exercises': UI.filter = 'all'; UI.q = ''; go('plans', 'pick', null); break;
+    case 'filter': UI.filter = d.m; render(); break;
+    case 'pick': {
+      const p = byId('plans', UI.planCtx); const ex = getEx(d.id);
+      p.days[UI.dayCtx].items.push({ id: uid(), exId: ex.id, sets: 3 });
+      put('plans', p); save(); go('plans', 'plan', p.id); break;
+    }
+    case 'edit-ex': UI.pickArg = UI.arg; UI.arg2 = d.id; UI.view = 'exedit'; render(); break;
+    case 'new-ex': UI.pickArg = UI.arg; UI.arg2 = null; UI.view = 'exedit'; render(); break;
+    case 'back-pick': UI.view = 'pick'; UI.arg = UI.pickArg; render(); break;
+    case 'save-ex': {
+      const v = id => document.getElementById(id).value;
+      const ex = UI.arg2 ? { ...getEx(UI.arg2) } : { id: uid(), custom: true };
+      if (ex.custom) ex.name = v('f-name').trim();
+      if (!ex.name) { alert('Give it a name.'); return; }
+      ex.muscle = v('f-muscle'); ex.equip = v('f-equip');
+      ex.repMin = parseInt(v('f-min'), 10); ex.repMax = parseInt(v('f-max'), 10);
+      ex.inc = fromDisp(v('f-inc').replace(',', '.')) ?? 0;
+      if (!(ex.repMin >= 1 && ex.repMax > ex.repMin)) { alert('Rep range: max must be bigger than min.'); return; }
+      put('exercises', ex); save(); UI.view = 'pick'; UI.arg = UI.pickArg; render(); break;
+    }
+    case 'del-ex': if (confirm('Delete this custom exercise?')) { del('exercises', UI.arg2); save(); UI.view = 'pick'; UI.arg = UI.pickArg; render(); } break;
+
+    // history
+    case 'hfilter': UI.filter2 = d.m; render(); break;
+    case 'open-session': go('history', 'session', d.id); break;
+    case 'open-ex': go('history', 'exchart', d.id); break;
+    case 'back-history': go('history'); break;
+    case 'del-session': if (confirm('Delete this workout from history? (Future targets are not changed.)')) { del('sessions', d.id); save(); go('history'); } break;
+
+    // settings
+    case 'unit': CFG.unit = d.u; saveCfg(); render(); break;
+    case 'save-sync':
+      CFG.syncUrl = document.getElementById('syncUrl').value.trim();
+      CFG.syncKey = document.getElementById('syncKey').value.trim();
+      CFG.syncState = CFG.syncUrl ? 'pend' : 'off'; CFG.syncMsg = '';
+      await saveCfg(); render(); await syncNow(); break;
+    case 'restore-drive': {
+      if (!confirm('Replace ALL data on this phone with the copy in Google Drive?')) return;
+      try { const j = await callScript({ action: 'pull' }); if (!validState(j.data)) throw new Error('No data in Drive yet');
+        S = j.data; await save({ sync: false }); alert('Restored from Drive.'); render(); } catch (err) { alert(err.message); }
+      break;
+    }
+    case 'export': exportBackup(); break;
+    case 'import': document.getElementById('importFile').click(); break;
+    case 'wipe':
+      if (confirm('Erase every plan and workout on this phone? This cannot be undone (unless you have a backup or Drive sync).') && confirm('Really erase?')) {
+        S = freshState(); await save({ sync: false }); go('today');
+      }
+      break;
+  }
+});
+document.getElementById('syncPill').onclick = () => syncNow();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+window.addEventListener('online', () => syncNow());
+
+// ───────────────────────── boot ─────────────────────────
+(async () => {
+  await load();
+  render();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if (navigator.storage?.persisted) navigator.storage.persisted().then(p => {
+    const el = document.getElementById('persist'); if (el) el.textContent = p ? 'Storage: persistent ✓' : 'Storage: standard (add to Home Screen and export backups regularly)';
+  });
+  syncNow();
+})();
+
+// test hook
+window.__lift = { get S() { return S; }, get CFG() { return CFG; }, mergeState, progressEntry };
