@@ -343,6 +343,7 @@ function renderPlans() {
     </div></div>`).join('')}
   <button class="primary block" data-action="new-plan">+ New plan</button>
   <button class="block" data-action="template">+ From template (3-day full body)</button>
+  <button class="block" data-action="template" data-kind="upperlower">+ From template (4-day upper/lower)</button>
   <button class="block" data-action="exercises">Exercise library</button>`;
 }
 
@@ -498,9 +499,15 @@ function renderSettings() {
 function setTitle(t) { document.getElementById('title').textContent = t; }
 
 // ───────────────────────── templates ─────────────────────────
-function makeTemplate() {
+function makeTemplate(kind = 'fullbody') {
   const L = n => 'lib-' + slug(n);
   const day = (name, items) => ({ id: uid(), name, items: items.map(([n, sets]) => ({ id: uid(), exId: L(n), sets })) });
+  if (kind === 'upperlower') return { id: uid(), name: 'Upper/Lower 4-day (cut)', active: false, days: [
+    day('Upper A', [['Dumbbell Bench Press', 3], ['Lat Pulldown', 3], ['Dumbbell Shoulder Press', 3], ['Seated Cable Row', 3], ['Lateral Raise', 3], ['Tricep Pushdown', 2]]),
+    day('Lower A', [['Leg Press', 3], ['Dumbbell Stiff Legged Deadlift', 3], ['Bulgarian Split Squat', 2], ['Leg Curl', 2], ['Calf Raise', 3], ['Plank', 2]]),
+    day('Upper B', [['Incline Dumbbell Press', 3], ['Dumbbell Row', 3], ['Pec Deck', 2], ['Face Pull', 2], ['Incline Curl', 2], ['Overhead Tricep Extension', 2]]),
+    day('Lower B', [['Dumbbell Hip Thrust', 3], ['Step-up', 3], ['Leg Extension', 2], ['Leg Curl', 2], ['Calf Raise', 3], ['Crunch', 2]]),
+  ] };
   return { id: uid(), name: 'Full body 3-day', active: false, days: [
     day('Day A', [['Squat', 3], ['Bench Press', 3], ['Barbell Row', 3], ['Lateral Raise', 2], ['Dumbbell Curl', 2]]),
     day('Day B', [['Romanian Deadlift', 3], ['Overhead Press', 3], ['Lat Pulldown', 3], ['Tricep Pushdown', 2], ['Plank', 2]]),
@@ -652,7 +659,7 @@ $main.addEventListener('click', async e => {
       const p = put('plans', { id: uid(), name: name.trim(), active: !activePlan(), days: [{ id: uid(), name: 'Day 1', items: [] }] });
       save(); go('plans', 'plan', p.id); break;
     }
-    case 'template': { const p = put('plans', makeTemplate()); if (!activePlan()) activate(p.id); save(); go('plans', 'plan', p.id); break; }
+    case 'template': { const p = put('plans', makeTemplate(d.kind)); if (!activePlan()) activate(p.id); save(); go('plans', 'plan', p.id); break; }
     case 'edit-plan': go('plans', 'plan', d.id); break;
     case 'activate': activate(d.id); save(); render(); break;
     case 'rename-plan': { const n = prompt('Plan name', plan.name); if (n) { plan.name = n.trim(); put('plans', plan); save(); render(); } break; }
