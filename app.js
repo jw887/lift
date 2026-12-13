@@ -4,7 +4,7 @@
 import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } from './algorithm.js';
 import { LIBRARY } from './library.js';
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -71,7 +71,7 @@ async function load() {
     const id = 'lib-' + slug(e.name);
     if (!S.exercises.some(x => x.id === id)) S.exercises.push({ id, ...e, custom: false, u: 0 });
   }
-  S.schedule ||= []; S.checks ||= []; S.runs ||= [];
+  S.schedule ||= []; S.checks ||= []; S.runs ||= []; S.paces ||= [];
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
 }
 let saveTimer;
@@ -248,7 +248,7 @@ function go(tab, view = null, arg = null) {
 }
 function render() {
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === UI.tab));
-  const views = { today: renderToday, week: renderWeek, progress: renderProgress, plans: renderPlans, history: renderHistory, settings: renderSettings };
+  const views = { today: renderToday, run: renderRun, week: renderWeek, progress: renderProgress, plans: renderPlans, history: renderHistory, settings: renderSettings };
   $main.innerHTML = views[UI.tab]();
   renderSyncPill();
 }
@@ -610,6 +610,84 @@ function comingUp() {
   }
   if (!rows.length) return '';
   return `<div class="card"><div class="row between"><h3>Coming up</h3><button class="ghost sm" data-action="goweek">Full week ›</button></div>${rows.join('')}</div>`;
+}
+// ── Run tab ──
+const RACE_DATE = () => { const r = live(S.schedule).flatMap(x => (x.items || []).filter(i => i.kind === 'race').map(() => x.id)).sort(); return r[r.length - 1] || null; };
+const daysBetween = (a, b) => { const [y1, m1, d1] = a.split('-').map(Number), [y2, m2, d2] = b.split('-').map(Number); return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 86400000); };
+function renderRun() {
+  setTitle('Run');
+  const today = localDate(), lifts = liftDates();
+  const runs = live(S.runs || []).slice().sort((a, b) => (b.start || b.date) < (a.start || a.date) ? -1 : 1);
+  const race = RACE_DATE();
+  // next planned run
+  let next = null;
+  for (let i = 0; i < 21 && !next; i++) {
+    const iso = isoAdd(today, i);
+    const it = (schedFor(iso)?.items || []).find(x => ['run', 'test', 'race'].includes(x.kind) && !itemDone(x, iso, lifts));
+    if (it) next = { iso, it };
+  }
+  // weekly km, last 8 weeks
+  const mon0 = mondayOf(today), weeks = [];
+  for (let w = 7; w >= 0; w--) {
+    const mon = isoAdd(mon0, -7 * w), end = isoAdd(mon, 6);
+    const km = runs.filter(r => r.date >= mon && r.date <= end).reduce((t, r) => t + (r.km || 0), 0);
+    weeks.push({ mon, km, plan: weekSummary(mon, lifts).kmPlan });
+  }
+  const maxKm = Math.max(5, ...weeks.map(w => Math.max(w.km, w.plan)));
+  const W = 340, H = 140, bw = W / weeks.length;
+  const bars = weeks.map((w, i) => {
+    const h = (w.km / maxKm) * (H - 30), ph = (w.plan / maxKm) * (H - 30), x = i * bw + 6;
+    return `<rect x="${x}" y="${H - 18 - h}" width="${bw - 12}" height="${h}" rx="4" fill="var(--good)"/>
+      ${w.plan ? `<line x1="${x - 2}" x2="${x + bw - 10}" y1="${H - 18 - ph}" y2="${H - 18 - ph}" stroke="var(--accent)" stroke-width="2" stroke-dasharray="4 3"/>` : ''}
+      <text x="${x + (bw - 12) / 2}" y="${H - 4}" fill="var(--muted)" font-size="10" text-anchor="middle">${+w.mon.slice(8)}/${+w.mon.slice(5, 7)}</text>
+      ${w.km ? `<text x="${x + (bw - 12) / 2}" y="${H - 22 - h}" fill="var(--text)" font-size="10" text-anchor="middle">${fmtKm(w.km)}</text>` : ''}`;
+  }).join('');
+  const tw = weeks[weeks.length - 1];
+  const longest = runs.reduce((m, r) => (!m || r.km > m.km ? r : m), null);
+  const fastest = runs.filter(r => r.km >= 3 && r.paceSecPerKm).reduce((m, r) => (!m || r.paceSecPerKm < m.paceSecPerKm ? r : m), null);
+  const recent4 = runs.filter(r => daysBetween(r.date, today) <= 28);
+  const avg = k => { const v = recent4.map(r => r[k]).filter(Boolean); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+  const pc = byId('paces', 'current');
+  const paces = pc ? [['Easy / long', pc.easy], ['Tempo', pc.tempo], ['Interval', pc.interval], ['Race goal', pc.goal]] : [];
+  return `
+    ${race ? `<div class="card hero" style="padding:14px"><div class="cap">Half marathon · ${esc(dayLabel(race))}</div>
+      <div class="big" style="font-size:38px">${Math.max(0, daysBetween(today, race))}</div><div class="cap">days to go · goal sub-2:00 (5:40/km)</div></div>` : ''}
+    ${next ? `<div class="card"><div class="row between"><h3>Next run</h3><span class="muted small">${daysBetween(today, next.iso) === 0 ? 'Today' : daysBetween(today, next.iso) === 1 ? 'Tomorrow' : esc(dayLabel(next.iso))}</span></div>
+      ${itemRow(next.it, next.iso, today, lifts)}</div>` : ''}
+    <div class="stats">
+      <div class="stat"><b>${fmtKm(tw.km)}/${fmtKm(tw.plan)}</b><span>km this week</span></div>
+      <div class="stat"><b>${avg('paceSecPerKm') ? fmtPace(Math.round(avg('paceSecPerKm'))).replace('/km', '') : '–'}</b><span>avg pace (4 wk)</span></div>
+      <div class="stat"><b>${avg('cadence') ? Math.round(avg('cadence')) : '–'}</b><span>avg cadence</span></div>
+    </div>
+    <div class="card"><div class="row between"><h3>Weekly distance</h3><span class="muted small"><span style="color:var(--good)">■</span> done <span style="color:var(--accent)">┄</span> plan</span></div>
+      <svg class="chart" viewBox="0 0 ${W} ${H}" style="margin-top:8px;background:none">${bars}</svg></div>
+    ${paces.length ? `<div class="card"><h3>Your training paces</h3>${paces.map(([k, v]) => `<div class="row between" style="padding:6px 0;border-top:1px solid var(--line)"><span>${esc(k)}</span><b>${esc(v || '–')}</b></div>`).join('')}
+      ${pc.note ? `<p class="muted small" style="margin:8px 0 0">${esc(pc.note)}</p>` : ''}</div>` : ''}
+    <div class="stats">
+      <div class="stat"><b>${runs.length}</b><span>runs logged</span></div>
+      <div class="stat"><b>${longest ? fmtKm(longest.km) : '–'}</b><span>longest km</span></div>
+      <div class="stat"><b>${fastest ? fmtPace(fastest.paceSecPerKm).replace('/km', '') : '–'}</b><span>fastest 3k+</span></div>
+    </div>
+    <h2>Recent runs</h2>
+    ${runs.length ? runs.slice(0, 15).map(runCard).join('') : '<div class="empty" style="padding:20px">No runs yet. Runs from your Garmin arrive here within an hour of syncing your watch.</div>'}`;
+}
+function runCard(r) {
+  const z = r.hrZonesSec || [], zt = z.reduce((a, b) => a + b, 0);
+  const zc = ['#5d6575', '#4f8cff', '#3ecf8e', '#f5a524', '#ff5d5d'];
+  const mins = r.movingSec ? `${Math.floor(r.movingSec / 60)}:${String(r.movingSec % 60).padStart(2, '0')}` : '';
+  return `<div class="card">
+    <div class="row between"><div class="grow"><h3>${esc(r.name || 'Run')}</h3><div class="muted small">${esc(dayLabel(r.date))}${r.sport && r.sport !== 'running' ? ' · ' + esc(r.sport.replace(/_/g, ' ')) : ''}</div></div>
+      <b style="font-size:20px">${fmtKm(r.km)} km</b></div>
+    <div class="stats" style="grid-template-columns:repeat(4,1fr);margin:8px 0 0">
+      <div class="stat" style="padding:6px"><b style="font-size:15px">${fmtPace(r.paceSecPerKm).replace('/km', '') || '–'}</b><span>pace</span></div>
+      <div class="stat" style="padding:6px"><b style="font-size:15px">${mins || '–'}</b><span>time</span></div>
+      <div class="stat" style="padding:6px"><b style="font-size:15px">${r.avgHr ? Math.round(r.avgHr) : '–'}</b><span>avg HR</span></div>
+      <div class="stat" style="padding:6px"><b style="font-size:15px">${r.cadence || '–'}</b><span>spm</span></div>
+    </div>
+    ${zt ? `<div style="display:flex;height:8px;border-radius:999px;overflow:hidden;margin-top:8px">${z.map((s, i) => s ? `<div style="width:${100 * s / zt}%;background:${zc[i]}"></div>` : '').join('')}</div>
+      <div class="muted small" style="margin-top:4px">HR zones · ${z.map((s, i) => s ? `Z${i + 1} ${Math.round(100 * s / zt)}%` : '').filter(Boolean).join(' · ')}</div>` : ''}
+    ${r.aerobicTE || r.trainingLoad ? `<div class="muted small" style="margin-top:4px">${r.aerobicTE ? `Aerobic TE ${r.aerobicTE}` : ''}${r.aerobicTE && r.trainingLoad ? ' · ' : ''}${r.trainingLoad ? `Load ${Math.round(r.trainingLoad)}` : ''}</div>` : ''}
+  </div>`;
 }
 function statusBadge(st) {
   return { done: '<span class="badge good">✓ Done</span>', partial: '<span class="badge good">Part done</span>',
