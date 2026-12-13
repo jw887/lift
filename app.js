@@ -4,7 +4,7 @@
 import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } from './algorithm.js';
 import { LIBRARY } from './library.js';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -267,7 +267,7 @@ function renderToday() {
   const idx = last ? plan.days.findIndex(d => d.id === last.dayId) : -1;
   const next = plan.days.length ? plan.days[(idx + 1) % plan.days.length] : null;
   const dl = deloadFor(plan);
-  return `
+  return `${comingUp()}
     <p class="muted small">Active plan</p><h2 style="margin-top:0">${esc(plan.name)}</h2>
     ${dl?.suggest ? `<div class="banner">⚠️ ${dl.slow} of ${dl.judged} lifts have come up short two sessions running (${esc(dl.slow_lifts.join(', '))}). Consider a lighter deload week.</div>` : ''}
     ${plan.days.length === 0 ? `<div class="empty">This plan has no days. <button class="ghost" data-action="edit-plan" data-id="${plan.id}">Edit plan</button></div>` : ''}
@@ -590,6 +590,21 @@ function renderWeek() {
     ${w.planned ? `<div class="bar"><div style="width:${Math.round(100 * w.done / w.planned)}%"></div></div>` : ''}
     ${days.join('')}`;
 }
+// Next few planned sessions, shown on the Workout tab.
+function comingUp() {
+  if (!live(S.schedule).length) return '';
+  const today = localDate(), lifts = liftDates(), rows = [];
+  for (let i = 0; i < 14 && rows.length < 4; i++) {
+    const iso = isoAdd(today, i);
+    for (const it of schedFor(iso)?.items || []) {
+      if (rows.length >= 4) break;
+      if (it.kind === 'rest') continue;
+      rows.push(itemRow({ ...it, detail: '' }, iso, today, lifts).replace('<div class="t">', `<div class="t"><span class="muted small">${i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : esc(dayLabel(iso))} · </span>`));
+    }
+  }
+  if (!rows.length) return '';
+  return `<div class="card"><div class="row between"><h3>Coming up</h3><button class="ghost sm" data-action="goweek">Full week ›</button></div>${rows.join('')}</div>`;
+}
 function statusBadge(st) {
   return { done: '<span class="badge good">✓ Done</span>', partial: '<span class="badge good">Part done</span>',
     missed: '<span class="badge warn">Missed</span>', oncall: '<span class="badge">On-call</span>', rest: '<span class="badge">Rest</span>',
@@ -794,6 +809,7 @@ function curPlan() { return byId('plans', UI.view === 'plan' ? UI.arg : UI.planC
 document.getElementById('tabs').addEventListener('click', e => {
   const b = e.target.closest('button[data-tab]'); if (!b) return;
   UI.filter = 'all'; UI.q = '';
+  if (b.dataset.tab === 'week') UI.wk = new Date().getDay() === 0 ? 1 : 0;
   go(b.dataset.tab);
 });
 
@@ -863,6 +879,7 @@ $main.addEventListener('click', async e => {
 
     // week & progress
     case 'wk': UI.wk = +d.wk; render(); break;
+    case 'goweek': UI.wk = new Date().getDay() === 0 ? 1 : 0; go('week'); break;
     case 'toggle-check': {
       const was = isChecked(d.id);
       put('checks', { id: d.id, done: !was });
