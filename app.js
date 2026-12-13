@@ -4,8 +4,9 @@
 import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } from './algorithm.js';
 import { LIBRARY } from './library.js';
 import { EX_GUIDE, restFor, runGuide, LIFT_WARMUP } from './guide.js';
+import { predict, trainingStatus, goalEta, hrProfile, raceSec, GOAL_VDOT, fmtTime, fmtPaceS, DIST } from './predictor.js';
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -72,7 +73,7 @@ async function load() {
     const id = 'lib-' + slug(e.name);
     if (!S.exercises.some(x => x.id === id)) S.exercises.push({ id, ...e, custom: false, u: 0 });
   }
-  S.schedule ||= []; S.checks ||= []; S.runs ||= []; S.paces ||= [];
+  S.schedule ||= []; S.checks ||= []; S.runs ||= []; S.paces ||= []; S.efforts ||= []; S.profile ||= [];
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
 }
 let saveTimer;
@@ -732,6 +733,101 @@ function comingUp() {
 // ── Run tab ──
 const RACE_DATE = () => { const r = live(S.schedule).flatMap(x => (x.items || []).filter(i => i.kind === 'race').map(() => x.id)).sort(); return r[r.length - 1] || null; };
 const daysBetween = (a, b) => { const [y1, m1, d1] = a.split('-').map(Number), [y2, m2, d2] = b.split('-').map(Number); return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 86400000); };
+// ── Race predictor card (top of Run tab) ──
+function hardRunIds() {
+  const ids = new Set();
+  for (const rec of live(S.schedule)) for (const it of rec.items || [])
+    if (it.kind === 'test' || it.kind === 'race') { const a = byId('checks', it.id)?.actual; if (a) ids.add(a); }
+  return ids;
+}
+const monthsTxt = m => m < 1.5 ? `~${Math.max(1, Math.round(m * 4.3))} weeks` : m > 36 ? '3+ years' : `~${Math.round(m)} months`;
+const monthLbl = iso => { const [y, m] = iso.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: 'short', year: 'numeric' }); };
+function predictorCard() {
+  const today = localDate(), runs = live(S.runs || []), efforts = live(S.efforts || []);
+  const prof = byId('profile', 'runner') || {}, hp = hrProfile(runs, prof), hard = hardRunIds();
+  const pred = predict(runs, efforts, prof, today, hard);
+  const st = trainingStatus(runs, prof, today, hard);
+  const race = RACE_DATE();
+  const eta = goalEta(pred, st, today, race);
+  const stColor = { prod: 'good', maint: '', base: '', over: 'warn', unprod: 'warn', detrain: 'bad', none: '' }[st.key];
+
+  const form = `<div class="tap" data-action="toggle-open" data-key="pred-add"><p class="small" style="margin:8px 0 0;color:var(--accent)">+ Enter a time-trial / race result ${chev('pred-add')}</p></div>
+    ${isOpen('pred-add') ? `<div class="expand">
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <select id="ef-dist"><option value="5">5K</option><option value="10">10K</option><option value="21.0975">Half</option><option value="3">3K</option></select>
+        <input id="ef-time" placeholder="mm:ss or h:mm:ss" style="flex:1;min-width:110px">
+        <input id="ef-date" type="date" value="${today}" style="width:140px">
+      </div>
+      <button class="primary sm" style="margin-top:8px" data-action="add-effort">Save result</button>
+      ${efforts.length ? `<div class="sub" style="margin-top:10px">Your results</div>${efforts.sort((a, b) => a.date < b.date ? 1 : -1).map(e => `<div class="row between small" style="padding:4px 0;border-top:1px solid var(--line)"><span>${esc(dayLabel(e.date))} · ${esc(e.label)}</span><span><b>${fmtTime(e.sec)}</b> <button class="ghost sm" data-action="del-effort" data-id="${e.id}">✕</button></span></div>`).join('')}` : ''}
+      <div class="sub" style="margin-top:10px">Heart rate (makes every run count)</div>
+      <div class="row" style="gap:6px"><input id="hr-max" inputmode="numeric" placeholder="max HR" value="${prof.hrMax || ''}" style="flex:1"><input id="hr-rest" inputmode="numeric" placeholder="resting HR" value="${prof.hrRest || ''}" style="flex:1"><button class="sm" data-action="save-hr">Save</button></div>
+      <p class="muted small" style="margin:4px 0 0">${hp.hrMax ? `Using max ${hp.hrMax}${hp.fromWatch ? ' (highest your watch has seen)' : ''}, resting ${hp.hrRest}.` : 'No max HR yet — runs can only count via time trials until one is known.'}</p>
+    </div>` : ''}`;
+
+  if (!pred) return `<div class="card hero pred">
+    <div class="cap">Race predictor</div>
+    <p style="margin:6px 0">No prediction yet — there's no hard effort and no heart-rate runs to work from.</p>
+    <p class="muted small" style="margin:0">Do the 5K time trial, then enter the time below. That alone gives a usable prediction.</p>
+    <div class="status ${stColor}" style="margin-top:10px"><b>Training status: ${esc(st.label)}</b><span>${esc(st.why)}</span></div>
+    ${form}</div>`;
+
+  const hmGap = pred.mid.hm - 7200;
+  const need5 = raceSec(GOAL_VDOT, DIST.FIVEK), need10 = raceSec(GOAL_VDOT, DIST.TENK);
+  const v = pred.vol;
+  const checks = [
+    [`5K ≤ ${fmtTime(need5)}`, fmtTime(pred.mid.k5), pred.mid.k5 <= need5],
+    [`10K ≤ ${fmtTime(need10)}`, fmtTime(pred.mid.k10), pred.mid.k10 <= need10],
+    ['Long run ≥ 16 km', `${fmtKm(v.longest)} km`, v.longest >= 16],
+    ['≥ 30 km / week', `${fmtKm(v.weeklyKm)} km`, v.weeklyKm >= 30],
+  ];
+  let verdict;
+  if (!eta || eta.done) verdict = '<b style="color:var(--good)">Sub-2 is within your current fitness. Now hold the pace for 21 km.</b>';
+  else {
+    const late = d => eta.daysToRace == null ? '' : (() => { const diff = Math.round(d * 30.4 - eta.daysToRace); return diff <= 0 ? ` — <span style="color:var(--good)">ready ${monthsTxt(-diff / 30.4)} before race day</span>` : ` — <span style="color:var(--bad)">${monthsTxt(diff / 30.4)} AFTER race day</span>`; })();
+    verdict = `<div class="eta"><span>At your current ${fmtKm(v.weeklyKm)} km/week</span><b>${monthsTxt(eta.months.now)} · ${esc(monthLbl(eta.etaNow))}</b><span class="small">${late(eta.months.now)}</span></div>
+      ${v.weeklyKm < 30 ? `<div class="eta"><span>If you build to 30 km/week with a 16 km+ long run</span><b>${monthsTxt(eta.months.at30)} · ${esc(monthLbl(eta.eta30))}</b><span class="small">${late(eta.months.at30)}</span></div>` : ''}`;
+  }
+  const truth = (() => {
+    if (!eta || eta.done) return 'You have the engine. The only thing left is pacing discipline and long-run durability.';
+    const bits = [];
+    if (pred.nEff === 0) bits.push('No time trial in the last 8 weeks, so this rests on heart rate — treat it as rough.');
+    if (v.weeklyKm < 20) bits.push(`${fmtKm(v.weeklyKm)} km/week will not get you to sub-2. Volume is the limiter, not willpower.`);
+    if (v.longest < 12) bits.push(`Your longest recent run is ${fmtKm(v.longest)} km. A half is 21.1 km — right now the back half would fall apart.`);
+    if (eta.daysToRace != null && eta.months.at30 * 30.4 > eta.daysToRace) bits.push('Even with a big jump in training, June is unlikely. Plan for sub-2 later, and run June for a PB.');
+    else if (eta.daysToRace != null) bits.push('June is possible only if the volume actually happens. Missed weeks push this date back.');
+    return bits.join(' ');
+  })();
+
+  return `<div class="card hero pred">
+    <div class="row between"><div class="cap">Race predictor</div><span class="cap">VDOT ${pred.v.toFixed(1)} ± ${pred.pm}</span></div>
+    <div class="row between" style="align-items:flex-end;margin-top:4px">
+      <div><div class="big" style="font-size:38px;line-height:1.1">${fmtTime(pred.mid.hm)}</div><div class="cap">half marathon · ${fmtPaceS(pred.mid.hm, DIST.HM)}</div></div>
+      <div style="text-align:right"><div class="small">range ${fmtTime(pred.fast.hm)}–${fmtTime(pred.slow.hm)}</div>
+        <div class="small" style="color:${hmGap > 0 ? 'var(--bad)' : 'var(--good)'}">${hmGap > 0 ? `${fmtTime(hmGap)} off sub-2` : 'sub-2 ✓'}</div></div>
+    </div>
+    <div class="stats" style="margin:10px 0 0">
+      <div class="stat"><b>${fmtTime(pred.mid.k5)}</b><span>5K</span></div>
+      <div class="stat"><b>${fmtTime(pred.mid.k10)}</b><span>10K</span></div>
+      <div class="stat"><b>${fmtTime(pred.mid.hm)}</b><span>Half</span></div>
+    </div>
+    <div class="status ${stColor}"><b>Training status: ${esc(st.label)}</b><span>${esc(st.why)}</span>
+      ${st.ratio != null ? `<span class="muted">7-day load ${st.acute} vs usual ${st.chronic}/week${st.trend != null ? ` · fitness ${st.trend >= 0 ? '+' : ''}${st.trend.toFixed(1)} VDOT vs last month` : ''}</span>` : ''}</div>
+    <div class="sub" style="margin-top:12px">When will you run sub-2:00?</div>
+    ${verdict}
+    <div class="sub" style="margin-top:12px">What sub-2 needs vs you now</div>
+    ${checks.map(([k, val, ok]) => `<div class="row between small" style="padding:4px 0;border-top:1px solid var(--line)"><span>${ok ? '✅' : '❌'} ${k}</span><b>${val}</b></div>`).join('')}
+    <div class="truth"><b>Honest take:</b> ${esc(truth)}</div>
+    ${form}
+    <div class="tap" data-action="toggle-open" data-key="pred-how"><p class="muted small" style="margin:8px 0 0">How is this worked out? ${chev('pred-how')}</p></div>
+    ${isOpen('pred-how') ? `<div class="expand small">
+      <p style="margin:0 0 6px">Fitness = <b>VDOT</b> (Jack Daniels' fitness score), estimated from: time trials/races (${pred.nEff}), heart-rate vs pace on your other runs (${pred.nHr}), Garmin VO2max (${pred.nGm}). Recent data counts more.</p>
+      <p style="margin:0 0 6px">Race times come from the Daniels–Gilbert equations. The half is then slowed ${Math.round((pred.endF - 1) * 100)}% for your endurance gap (long run and weekly km), because VDOT alone assumes you're trained for the distance.</p>
+      <p style="margin:0 0 6px">Sub-2 needs VDOT ${GOAL_VDOT.toFixed(1)}${eta && !eta.done ? ` (${eta.needV.toFixed(1)} at today's volume)` : ''}. Time-to-goal uses typical gains for newer runners (more km/week → faster gains, slowing as you get fitter), blended with your own measured trend once there are 6+ weeks of data.</p>
+      <p style="margin:0" class="muted">Heat and humidity push your heart rate up, which makes HR-based estimates pessimistic. A cool-evening time trial every 4–6 weeks keeps this honest.</p></div>` : ''}
+  </div>`;
+}
+
 function renderRun() {
   setTitle('Run');
   const today = localDate(), lifts = liftDates();
@@ -768,6 +864,7 @@ function renderRun() {
   const pc = byId('paces', 'current');
   const paces = pc ? [['Easy / long', pc.easy], ['Tempo', pc.tempo], ['Interval', pc.interval], ['Race goal', pc.goal]] : [];
   return `
+    ${predictorCard()}
     ${race ? `<div class="card hero" style="padding:14px"><div class="cap">Half marathon · ${esc(dayLabel(race))}</div>
       <div class="big" style="font-size:38px">${Math.max(0, daysBetween(today, race))}</div><div class="cap">days to go · goal sub-2:00 (5:40/km)</div></div>` : ''}
     ${next ? `<div class="card"><div class="row between"><h3>Next run</h3><span class="muted small">${daysBetween(today, next.iso) === 0 ? 'Today' : daysBetween(today, next.iso) === 1 ? 'Tomorrow' : esc(dayLabel(next.iso))}</span></div>
@@ -1063,6 +1160,23 @@ $main.addEventListener('click', async e => {
   const plan = curPlan();
   switch (a) {
     case 'toggle-open': UI.open[d.key] = !UI.open[d.key]; render(); return;
+    case 'add-effort': {
+      const km = +document.getElementById('ef-dist').value, raw = document.getElementById('ef-time').value.trim();
+      const date = document.getElementById('ef-date').value || localDate();
+      const parts = raw.split(/[:.]/).map(Number);
+      if (!raw || parts.some(isNaN) || parts.length < 2 || parts.length > 3) { alert('Enter the time like 32:30 or 1:05:10'); return; }
+      const sec = parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts[0] * 60 + parts[1];
+      const pace = sec / km; if (pace < 150 || pace > 720) { alert(`That's ${Math.floor(pace / 60)}:${String(Math.round(pace % 60)).padStart(2, '0')}/km — check the time and distance.`); return; }
+      const label = { 5: '5K', 10: '10K', 21.0975: 'Half marathon', 3: '3K' }[km] || `${km} km`;
+      put('efforts', { id: uid(), date, km, sec, label }); save(); render(); return;
+    }
+    case 'del-effort': if (confirm('Delete this result?')) { del('efforts', d.id); save(); render(); } return;
+    case 'save-hr': {
+      const mx = parseInt(document.getElementById('hr-max').value, 10), rs = parseInt(document.getElementById('hr-rest').value, 10);
+      if (mx && (mx < 150 || mx > 220)) { alert('Max HR should be between 150 and 220.'); return; }
+      if (rs && (rs < 35 || rs > 90)) { alert('Resting HR should be between 35 and 90.'); return; }
+      put('profile', { id: 'runner', hrMax: mx || null, hrRest: rs || null }); save(); render(); return;
+    }
     // workout
     case 'start': {
       const p = activePlan(); startSession(p, p.days.find(x => x.id === d.day)); break;
