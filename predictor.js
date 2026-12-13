@@ -153,7 +153,7 @@ export function trainingStatus(runs, profile, today, hardRunIds) {
   let key, label, why;
   if (!runs.length) { key = 'none'; label = 'No data'; why = 'No runs have synced from your Garmin yet.'; }
   else if (lastRun >= 14) { key = 'detrain'; label = 'Detraining'; why = `No run for ${lastRun} days. Aerobic fitness starts slipping after ~2 weeks off.`; }
-  else if (firstRun < 21) { key = 'base'; label = 'Building a baseline'; why = `Only ${firstRun + 1} days of runs synced. Status gets reliable after 3–4 weeks of data.`; }
+  else if (firstRun < 21) { key = 'base'; label = 'Building a baseline'; why = `Only ${firstRun + 1} day${firstRun ? "s" : ""} of runs synced. Status gets reliable after 3–4 weeks of data.`; }
   else if (chronic < 30) { key = 'detrain'; label = 'Detraining'; why = 'Your training load is too low to hold, let alone build, fitness.'; }
   else if (ratio > 1.5) { key = 'over'; label = 'Overreaching'; why = `This week is ${Math.round(ratio * 100)}% of your usual load — injury risk is up. Back off a little.`; }
   else if (ratio < 0.7) { key = 'detrain'; label = 'Detraining'; why = `This week is only ${Math.round(ratio * 100)}% of your usual load.`; }
@@ -169,7 +169,7 @@ export function trainingStatus(runs, profile, today, hardRunIds) {
 // diminishing returns as fitness rises. If you have 6+ weeks of data, your measured
 // trend is blended in.
 export function monthlyGain(vdot, weeklyKm) {
-  const base = Math.min(1.8, Math.max(0.2, 0.2 + 0.05 * weeklyKm));
+  const base = Math.min(1.4, Math.max(0.15, 0.15 + 0.035 * weeklyKm));
   const level = vdot < 35 ? 1 : vdot < 42 ? 0.65 : 0.35;
   return base * level;
 }

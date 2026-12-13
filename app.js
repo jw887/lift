@@ -6,7 +6,7 @@ import { LIBRARY } from './library.js';
 import { EX_GUIDE, restFor, runGuide, LIFT_WARMUP } from './guide.js';
 import { predict, trainingStatus, goalEta, hrProfile, raceSec, GOAL_VDOT, fmtTime, fmtPaceS, DIST } from './predictor.js';
 
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.1';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -737,7 +737,12 @@ const daysBetween = (a, b) => { const [y1, m1, d1] = a.split('-').map(Number), [
 function hardRunIds() {
   const ids = new Set();
   for (const rec of live(S.schedule)) for (const it of rec.items || [])
-    if (it.kind === 'test' || it.kind === 'race') { const a = byId('checks', it.id)?.actual; if (a) ids.add(a); }
+    if (it.kind === 'test' || it.kind === 'race') {
+      const c = byId('checks', it.id); if (!c?.done) continue;
+      // the hard effort is the longest run that day (the warm-up jog is often logged separately)
+      const day = runsOn(rec.id).sort((x, y) => (y.km || 0) - (x.km || 0))[0];
+      if (day && day.km >= 3) ids.add(day.id); else if (c.actual) ids.add(c.actual);
+    }
   return ids;
 }
 const monthsTxt = m => m < 1.5 ? `~${Math.max(1, Math.round(m * 4.3))} weeks` : m > 36 ? '3+ years' : `~${Math.round(m)} months`;
@@ -785,14 +790,14 @@ function predictorCard() {
   if (!eta || eta.done) verdict = '<b style="color:var(--good)">Sub-2 is within your current fitness. Now hold the pace for 21 km.</b>';
   else {
     const late = d => eta.daysToRace == null ? '' : (() => { const diff = Math.round(d * 30.4 - eta.daysToRace); return diff <= 0 ? ` — <span style="color:var(--good)">ready ${monthsTxt(-diff / 30.4)} before race day</span>` : ` — <span style="color:var(--bad)">${monthsTxt(diff / 30.4)} AFTER race day</span>`; })();
-    verdict = `<div class="eta"><span>At your current ${fmtKm(v.weeklyKm)} km/week</span><b>${monthsTxt(eta.months.now)} · ${esc(monthLbl(eta.etaNow))}</b><span class="small">${late(eta.months.now)}</span></div>
-      ${v.weeklyKm < 30 ? `<div class="eta"><span>If you build to 30 km/week with a 16 km+ long run</span><b>${monthsTxt(eta.months.at30)} · ${esc(monthLbl(eta.eta30))}</b><span class="small">${late(eta.months.at30)}</span></div>` : ''}`;
+    verdict = `${st.key === 'base' ? `<p class="muted small" style="margin:4px 0">Not enough weeks of runs yet to judge your current volume — showing the target-volume scenario.</p>` : `<div class="eta"><span>At your current ${fmtKm(v.weeklyKm)} km/week</span><b>${monthsTxt(eta.months.now)} · ${esc(monthLbl(eta.etaNow))}</b><span class="small">${late(eta.months.now)}</span></div>`}
+      ${v.weeklyKm < 30 || st.key === 'base' ? `<div class="eta"><span>If you build to 30 km/week with a 16 km+ long run</span><b>${monthsTxt(eta.months.at30)} · ${esc(monthLbl(eta.eta30))}</b><span class="small">${late(eta.months.at30)}</span></div>` : ''}`;
   }
   const truth = (() => {
     if (!eta || eta.done) return 'You have the engine. The only thing left is pacing discipline and long-run durability.';
     const bits = [];
     if (pred.nEff === 0) bits.push('No time trial in the last 8 weeks, so this rests on heart rate — treat it as rough.');
-    if (v.weeklyKm < 20) bits.push(`${fmtKm(v.weeklyKm)} km/week will not get you to sub-2. Volume is the limiter, not willpower.`);
+    if (v.weeklyKm < 20 && st.key !== 'base') bits.push(`${fmtKm(v.weeklyKm)} km/week will not get you to sub-2. Volume is the limiter, not willpower.`);
     if (v.longest < 12) bits.push(`Your longest recent run is ${fmtKm(v.longest)} km. A half is 21.1 km — right now the back half would fall apart.`);
     if (eta.daysToRace != null && eta.months.at30 * 30.4 > eta.daysToRace) bits.push('Even with a big jump in training, June is unlikely. Plan for sub-2 later, and run June for a PB.');
     else if (eta.daysToRace != null) bits.push('June is possible only if the volume actually happens. Missed weeks push this date back.');
@@ -812,7 +817,7 @@ function predictorCard() {
       <div class="stat"><b>${fmtTime(pred.mid.hm)}</b><span>Half</span></div>
     </div>
     <div class="status ${stColor}"><b>Training status: ${esc(st.label)}</b><span>${esc(st.why)}</span>
-      ${st.ratio != null ? `<span class="muted">7-day load ${st.acute} vs usual ${st.chronic}/week${st.trend != null ? ` · fitness ${st.trend >= 0 ? '+' : ''}${st.trend.toFixed(1)} VDOT vs last month` : ''}</span>` : ''}</div>
+      ${st.ratio != null && st.key !== 'base' ? `<span class="muted">7-day load ${st.acute} vs usual ${st.chronic}/week${st.trend != null ? ` · fitness ${st.trend >= 0 ? '+' : ''}${st.trend.toFixed(1)} VDOT vs last month` : ''}</span>` : ''}</div>
     <div class="sub" style="margin-top:12px">When will you run sub-2:00?</div>
     ${verdict}
     <div class="sub" style="margin-top:12px">What sub-2 needs vs you now</div>
