@@ -4,7 +4,7 @@
 import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } from './algorithm.js';
 import { LIBRARY } from './library.js';
 
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.2.2';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -511,8 +511,9 @@ const schedFor = iso => byId('schedule', iso);
 const isChecked = id => !!byId('checks', id)?.done;
 const liftDates = () => new Set(doneSessions().map(s => s.date));
 function itemDone(it, iso, lifts = liftDates()) {
-  if (it.kind === 'lift') return lifts.has(iso) || isChecked(it.id);
-  return isChecked(it.id);
+  const c = byId('checks', it.id);
+  if (it.kind === 'lift') return c?.undone ? false : (lifts.has(iso) || !!c?.done);
+  return !!c?.done;
 }
 // status of one date: done | partial | missed | rest | oncall | future | today | none
 function dayStatus(iso, today = localDate(), lifts = liftDates()) {
@@ -614,12 +615,13 @@ function itemRow(it, iso, today, lifts) {
   const ok = TRAIN.has(it.kind) && itemDone(it, iso, lifts);
   const past = iso < today;
   let ctl = '';
+  const attrs = `data-action="toggle-check" data-id="${esc(it.id)}" data-kind="${it.kind}" data-date="${iso}" data-title="${esc(it.title)}"`;
   if (it.kind === 'lift') {
-    ctl = ok ? '<button class="chk on" disabled>✓</button>'
+    ctl = ok ? `<button class="chk on" ${attrs}>✓</button>`
       : iso === today ? `<button class="primary sm" data-action="start-named" data-name="${esc(it.dayName || '')}">Start</button>`
-      : `<button class="chk ${past ? 'miss' : ''}" data-action="toggle-check" data-id="${esc(it.id)}" data-kind="lift">${past ? '✕' : ''}</button>`;
+      : `<button class="chk ${past ? 'miss' : ''}" ${attrs}>${past ? '✕' : ''}</button>`;
   } else if (TRAIN.has(it.kind)) {
-    ctl = `<button class="chk ${ok ? 'on' : past ? 'miss' : ''}" data-action="toggle-check" data-id="${esc(it.id)}" data-kind="run">${ok ? '✓' : past ? '✕' : ''}</button>`;
+    ctl = `<button class="chk ${ok ? 'on' : past ? 'miss' : ''}" ${attrs}>${ok ? '✓' : past ? '✕' : ''}</button>`;
   }
   return `<div class="item ${ok ? 'done' : ''}"><div class="ic">${ICON[it.kind] || '•'}</div>
     <div class="grow"><div class="t">${esc(it.title)}${it.km ? ` · ${fmtKm(it.km)} km` : ''}</div>${it.detail ? `<div class="dt">${esc(it.detail)}</div>` : ''}</div>
@@ -881,10 +883,17 @@ $main.addEventListener('click', async e => {
     case 'wk': UI.wk = +d.wk; render(); break;
     case 'goweek': UI.wk = new Date().getDay() === 0 ? 1 : 0; go('week'); break;
     case 'toggle-check': {
-      const was = isChecked(d.id);
-      put('checks', { id: d.id, done: !was });
+      const it = { id: d.id, kind: d.kind };
+      const was = itemDone(it, d.date);
+      if (was) {
+        const fromWorkout = d.kind === 'lift' && liftDates().has(d.date);
+        if (!confirm(`Undo "${d.title}"?\n\nIt will be marked as NOT done${fromWorkout ? ' (your logged workout stays in History)' : ''}.`)) return;
+        put('checks', { id: d.id, done: false, undone: fromWorkout });
+        save(); render(); break;
+      }
+      put('checks', { id: d.id, done: true, undone: false });
       save(); render();
-      if (!was) celebrate(d.kind === 'run' ? `Run done! 🏃 ${streakInfo().current}-day streak` : `Done! 🔥 ${streakInfo().current}-day streak`);
+      celebrate(d.kind === 'lift' ? `Done! 🔥 ${streakInfo().current}-day streak` : `Run done! 🏃 ${streakInfo().current}-day streak`);
       break;
     }
     case 'start-named': {
