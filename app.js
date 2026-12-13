@@ -5,7 +5,7 @@ import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } 
 import { LIBRARY } from './library.js';
 import { EX_GUIDE, restFor, runGuide, LIFT_WARMUP } from './guide.js';
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -224,22 +224,93 @@ function finishSession(sess) {
 }
 
 // ───────────────────────── rest timer ─────────────────────────
-let timerInt = null, timerEnd = 0;
+// iOS freezes a web app's JavaScript when the phone locks or the app is backgrounded,
+// so the timer is built to survive that:
+//  • the screen is kept awake (Wake Lock) for the whole workout, so the phone doesn't auto-lock;
+//  • the end time is a timestamp saved to storage, so after unlocking / reopening the countdown is
+//    still exact (it never "pauses");
+//  • when rest ends it beeps and flashes; if the end passed while you were away, it beeps as soon
+//    as you come back.
+let timerInt = null, timerEnd = 0, timerBeeped = false;
 const $timer = document.getElementById('timer');
+const TKEY = 'lift-rest-end';
+
+// ── sound (iOS only allows audio that was unlocked by a tap) ──
+let actx = null;
+function unlockAudio() {
+  try {
+    if (!actx) {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      // 'transient' = a short alert that ducks your music instead of stopping it
+      try { if (navigator.audioSession) navigator.audioSession.type = 'transient'; } catch {}
+      actx = new AC();
+    }
+    if (actx.state !== 'running') actx.resume();
+  } catch {}
+}
+function beep() {
+  if (!actx) return;
+  try {
+    if (actx.state !== 'running') actx.resume();
+    const t0 = actx.currentTime + 0.05;
+    [0, 0.25, 0.5].forEach((dt, i) => {
+      const o = actx.createOscillator(), g = actx.createGain();
+      o.type = 'sine'; o.frequency.value = i === 2 ? 1320 : 880;
+      g.gain.setValueAtTime(0.0001, t0 + dt);
+      g.gain.exponentialRampToValueAtTime(0.6, t0 + dt + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 0.18);
+      o.connect(g).connect(actx.destination); o.start(t0 + dt); o.stop(t0 + dt + 0.2);
+    });
+  } catch {}
+  navigator.vibrate?.([200, 100, 200]); // Android only; iPhone ignores it
+}
+document.addEventListener('pointerdown', unlockAudio, { capture: true });
+
+// ── keep the screen on during a workout ──
+let wakeLock = null;
+async function syncWakeLock() {
+  const want = !!activeSession() && document.visibilityState === 'visible';
+  try {
+    if (want && !wakeLock && 'wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!want && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch { wakeLock = null; }
+}
+
+function tickTimer() {
+  const left = Math.ceil((timerEnd - Date.now()) / 1000);
+  $timer.hidden = false;
+  $timer.classList.toggle('over', left <= 0);
+  $timer.textContent = left > 0 ? `Rest ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}  ✕` : `Rest done — go!  ✕`;
+  if (left <= 0 && !timerBeeped) {
+    timerBeeped = true; beep();
+    document.body.classList.add('flash'); setTimeout(() => document.body.classList.remove('flash'), 1200);
+  }
+  if (left < -60) stopTimer();
+}
+function runTimer(end, beeped = false) {
+  timerEnd = end; timerBeeped = beeped;
+  clearInterval(timerInt);
+  tickTimer(); timerInt = setInterval(tickTimer, 250);
+}
 function startTimer() {
   if (!CFG.rest) return;
-  timerEnd = Date.now() + CFG.rest * 1000;
-  clearInterval(timerInt);
-  const tick = () => {
-    const left = Math.round((timerEnd - Date.now()) / 1000);
-    $timer.hidden = false;
-    $timer.classList.toggle('over', left <= 0);
-    $timer.textContent = left > 0 ? `Rest ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}  ✕` : `Rest done — go!  ✕`;
-    if (left < -60) stopTimer();
-  };
-  tick(); timerInt = setInterval(tick, 500);
+  unlockAudio();
+  const end = Date.now() + CFG.rest * 1000;
+  try { localStorage.setItem(TKEY, String(end)); } catch {}
+  runTimer(end);
 }
-function stopTimer() { clearInterval(timerInt); $timer.hidden = true; }
+function stopTimer() {
+  clearInterval(timerInt); timerInt = null; $timer.hidden = true; timerEnd = 0;
+  try { localStorage.removeItem(TKEY); } catch {}
+}
+// Pick the timer back up after the app was reloaded or iOS killed it in the background.
+function resumeTimer() {
+  let end = 0; try { end = +localStorage.getItem(TKEY) || 0; } catch {}
+  if (!end || !activeSession() || Date.now() - end > 60000) { if (end) stopTimer(); return; }
+  runTimer(end);
+}
 $timer.onclick = stopTimer;
 
 // ───────────────────────── rendering ─────────────────────────
@@ -252,6 +323,7 @@ function render() {
   const views = { today: renderToday, run: renderRun, week: renderWeek, progress: renderProgress, plans: renderPlans, history: renderHistory, settings: renderSettings };
   $main.innerHTML = views[UI.tab]();
   renderSyncPill();
+  syncWakeLock();
 }
 
 // ───────────────────────── tap-to-expand guides ─────────────────────────
@@ -1137,13 +1209,21 @@ $main.addEventListener('click', async e => {
 document.getElementById('syncPill').onclick = () => syncNow();
 // Block pinch-zoom gestures (iOS Safari); double-tap zoom is turned off in CSS (touch-action).
 ['gesturestart', 'gesturechange'].forEach(ev => document.addEventListener(ev, e => e.preventDefault(), { passive: false }));
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+document.addEventListener('visibilitychange', () => {
+  syncWakeLock();
+  if (document.visibilityState === 'visible') {
+    unlockAudio();
+    if (timerEnd) tickTimer();   // jump straight to the right time (and beep if rest ended while away)
+    syncNow();
+  }
+});
 window.addEventListener('online', () => syncNow());
 
 // ───────────────────────── boot ─────────────────────────
 (async () => {
   await load();
   render();
+  resumeTimer();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   if (navigator.storage?.persisted) navigator.storage.persisted().then(p => {
     const el = document.getElementById('persist'); if (el) el.textContent = p ? 'Storage: persistent ✓' : 'Storage: standard (add to Home Screen and export backups regularly)';

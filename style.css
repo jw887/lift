@@ -140,3 +140,8 @@ pre.code { white-space: pre-wrap; word-break: break-all; background: var(--bg); 
 .expand .tgt { font-size: 13px; color: var(--good); margin: 2px 0; }
 .cue { margin: 4px 0; padding-left: 18px; font-size: 13px; line-height: 1.4; }
 .cue li { margin: 2px 0; }
+
+/* rest-over flash */
+body.flash::after { content: ''; position: fixed; inset: 0; background: var(--good); opacity: 0; pointer-events: none; z-index: 50; animation: flash 1.2s ease-out; }
+@keyframes flash { 0%, 40% { opacity: .35; } 20%, 60% { opacity: 0; } 50% { opacity: .35; } 100% { opacity: 0; } }
+#timer { font-variant-numeric: tabular-nums; }
