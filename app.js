@@ -4,7 +4,7 @@
 import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } from './algorithm.js';
 import { LIBRARY } from './library.js';
 
-const APP_VERSION = '1.2.2';
+const APP_VERSION = '1.3.0';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -58,7 +58,7 @@ function fmtDate(iso) {
 function freshState() {
   return {
     exercises: LIBRARY.map(e => ({ id: 'lib-' + slug(e.name), ...e, custom: false, u: 0 })),
-    plans: [], targets: [], sessions: [], schedule: [], checks: [],
+    plans: [], targets: [], sessions: [], schedule: [], checks: [], runs: [],
   };
 }
 
@@ -71,7 +71,7 @@ async function load() {
     const id = 'lib-' + slug(e.name);
     if (!S.exercises.some(x => x.id === id)) S.exercises.push({ id, ...e, custom: false, u: 0 });
   }
-  S.schedule ||= []; S.checks ||= [];
+  S.schedule ||= []; S.checks ||= []; S.runs ||= [];
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
 }
 let saveTimer;
@@ -510,6 +510,9 @@ const dayLabel = iso => { const [y, m, d] = iso.split('-').map(Number); return n
 const schedFor = iso => byId('schedule', iso);
 const isChecked = id => !!byId('checks', id)?.done;
 const liftDates = () => new Set(doneSessions().map(s => s.date));
+const runsOn = iso => live(S.runs || []).filter(r => r.date === iso);
+const fmtPace = sec => sec ? `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}/km` : '';
+const runLine = r => [`${fmtKm(r.km)} km`, fmtPace(r.paceSecPerKm), r.avgHr ? `HR ${Math.round(r.avgHr)}` : '', r.cadence ? `${r.cadence} spm` : ''].filter(Boolean).join(' · ');
 function itemDone(it, iso, lifts = liftDates()) {
   const c = byId('checks', it.id);
   if (it.kind === 'lift') return c?.undone ? false : (lifts.has(iso) || !!c?.done);
@@ -520,7 +523,7 @@ function dayStatus(iso, today = localDate(), lifts = liftDates()) {
   const rec = schedFor(iso);
   const items = (rec?.items || []).filter(i => TRAIN.has(i.kind));
   const done = items.filter(i => itemDone(i, iso, lifts)).length;
-  const extra = !items.length && lifts.has(iso);       // trained on an unscheduled day: still counts
+  const extra = !items.length && (lifts.has(iso) || runsOn(iso).length > 0);   // trained on an unscheduled day: still counts
   if (extra) return 'done';
   if (!rec) return iso > today ? 'future' : 'none';
   if (!items.length) return rec.items.some(i => i.kind === 'oncall') ? 'oncall' : 'rest';
@@ -551,7 +554,7 @@ function weekSummary(mon, lifts = liftDates()) {
       const ok = itemDone(it, iso, lifts);
       planned++; if (ok) done++;
       if (it.kind === 'lift') { liftsP++; if (ok) liftsD++; }
-      else { runsP++; if (ok) runsD++; kmPlan += it.km || 0; if (ok) kmDone += it.km || 0; }
+      else { runsP++; if (ok) runsD++; kmPlan += it.km || 0; if (ok) { const a = byId('checks', it.id)?.actual, r = a && byId('runs', a); kmDone += r ? r.km : (it.km || 0); } }
     }
   }
   return { planned, done, kmPlan, kmDone, liftsP, liftsD, runsP, runsD };
@@ -569,10 +572,12 @@ function renderWeek() {
     const iso = isoAdd(mon, i), rec = schedFor(iso);
     const items = rec?.items || [];
     const extraLift = !items.some(x => x.kind === 'lift') && lifts.has(iso);
+    const unscheduledRuns = runsOn(iso).length;
     days.push(`<div class="day ${iso === today ? 'today' : iso < today ? 'past' : ''}">
       <div class="dh"><b>${esc(dayLabel(iso))}${iso === today ? ' · Today' : ''}</b>${statusBadge(dayStatus(iso, today, lifts))}</div>
-      ${items.length ? items.map(it => itemRow(it, iso, today, lifts)).join('') : (extraLift ? '' : '<p class="muted small" style="margin:2px 0">Nothing planned</p>')}
+      ${items.length ? items.map(it => itemRow(it, iso, today, lifts)).join('') : (extraLift || unscheduledRuns ? '' : '<p class="muted small" style="margin:2px 0">Nothing planned</p>')}
       ${extraLift ? `<div class="item done"><div class="ic">🏋️</div><div><div class="t">Workout logged</div></div><div></div></div>` : ''}
+      ${runsOn(iso).filter(r => !live(S.checks).some(c => c.actual === r.id && c.done)).map(r => `<div class="item done"><div class="ic">⌚</div><div class="grow"><div class="t">${esc(r.name || 'Run')}</div><div class="actual">${esc(runLine(r))}</div></div><div></div></div>`).join('')}
     </div>`);
   }
   return `
@@ -623,8 +628,9 @@ function itemRow(it, iso, today, lifts) {
   } else if (TRAIN.has(it.kind)) {
     ctl = `<button class="chk ${ok ? 'on' : past ? 'miss' : ''}" ${attrs}>${ok ? '✓' : past ? '✕' : ''}</button>`;
   }
+  const act = byId('checks', it.id)?.actual, run = act && byId('runs', act);
   return `<div class="item ${ok ? 'done' : ''}"><div class="ic">${ICON[it.kind] || '•'}</div>
-    <div class="grow"><div class="t">${esc(it.title)}${it.km ? ` · ${fmtKm(it.km)} km` : ''}</div>${it.detail ? `<div class="dt">${esc(it.detail)}</div>` : ''}</div>
+    <div class="grow"><div class="t">${esc(it.title)}${it.km ? ` · ${fmtKm(it.km)} km` : ''}</div>${it.detail ? `<div class="dt">${esc(it.detail)}</div>` : ''}${run && ok ? `<div class="actual">⌚ ${esc(runLine(run))}</div>` : ''}</div>
     <div>${ctl}</div></div>`;
 }
 
@@ -646,7 +652,13 @@ function renderProgress() {
   }
   const pct = due ? Math.round(100 * done / due) : 0;
   const tw = weekSummary(mondayOf(today), lifts);
-  const allTime = (() => { let km = 0, runs = 0; for (const r of live(S.schedule)) for (const it of r.items || []) if (it.kind !== 'lift' && TRAIN.has(it.kind) && isChecked(it.id)) { km += it.km || 0; runs++; } return { km, runs }; })();
+  const allTime = (() => {
+    const real = live(S.runs || []);
+    let km = real.reduce((t, r) => t + (r.km || 0), 0), runs = real.length;
+    const counted = new Set(live(S.checks).filter(c => c.actual).map(c => c.id));
+    for (const r of live(S.schedule)) for (const it of r.items || []) if (it.kind !== 'lift' && TRAIN.has(it.kind) && isChecked(it.id) && !counted.has(it.id)) { km += it.km || 0; runs++; }
+    return { km, runs };
+  })();
   const liftCount = doneSessions().length;
   const msg = current >= 14 ? 'Unstoppable. Keep the chain alive. ⛓️' : current >= 7 ? 'A full week unbroken — this is who you are now.'
     : current >= 3 ? 'Momentum is building. Don\'t break the chain!' : current >= 1 ? 'Good start. Show up again next session.' : 'Every streak starts with one session. Today counts.';
@@ -764,9 +776,10 @@ function mergeColl(a = [], b = []) {
 }
 function mergeState(a, b) {
   if (!validState(b)) return a;
-  return { exercises: mergeColl(a.exercises, b.exercises), plans: mergeColl(a.plans, b.plans),
-    targets: mergeColl(a.targets, b.targets), sessions: mergeColl(a.sessions, b.sessions),
-    schedule: mergeColl(a.schedule, b.schedule), checks: mergeColl(a.checks, b.checks) };
+  // every collection either side carries (exercises, plans, targets, sessions, schedule, checks, runs…)
+  const out = {};
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (Array.isArray(a[k]) || Array.isArray(b[k])) out[k] = mergeColl(a[k], b[k]);
+  return out;
 }
 async function callScript(body) {
   const r = await fetch(CFG.syncUrl, { method: 'POST', body: JSON.stringify({ key: CFG.syncKey, ...body }), redirect: 'follow' });
