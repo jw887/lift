@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#0f1115">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -21,10 +21,13 @@
 </header>
 <main id="main"></main>
 <div id="timer" hidden></div>
+<div id="fx" aria-hidden="true"></div>
 <nav id="tabs">
   <button data-tab="today">🏋️<span>Workout</span></button>
-  <button data-tab="plans">🗂️<span>Plans</span></button>
+  <button data-tab="week">📅<span>Week</span></button>
+  <button data-tab="progress">🔥<span>Progress</span></button>
   <button data-tab="history">📈<span>History</span></button>
+  <button data-tab="plans">🗂️<span>Plans</span></button>
   <button data-tab="settings">⚙️<span>Settings</span></button>
 </nav>
 <script type="module" src="app.js"></script>

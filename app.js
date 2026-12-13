@@ -4,7 +4,7 @@
 import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } from './algorithm.js';
 import { LIBRARY } from './library.js';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.2.0';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -40,7 +40,7 @@ async function kvSet(k, v) {
 //              deleted records stay as tombstones { id, deleted: true, u } so deletes sync.
 // CFG (this device only): unit, rest, syncUrl, syncKey, lastSync, syncState, syncMsg
 let S, CFG;
-const UI = { tab: 'today', view: null, arg: null, filter: 'all', q: '', recap: null };
+const UI = { tab: 'today', view: null, arg: null, filter: 'all', q: '', recap: null, wk: 0 };
 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
@@ -58,7 +58,7 @@ function fmtDate(iso) {
 function freshState() {
   return {
     exercises: LIBRARY.map(e => ({ id: 'lib-' + slug(e.name), ...e, custom: false, u: 0 })),
-    plans: [], targets: [], sessions: [],
+    plans: [], targets: [], sessions: [], schedule: [], checks: [],
   };
 }
 
@@ -71,6 +71,7 @@ async function load() {
     const id = 'lib-' + slug(e.name);
     if (!S.exercises.some(x => x.id === id)) S.exercises.push({ id, ...e, custom: false, u: 0 });
   }
+  S.schedule ||= []; S.checks ||= [];
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
 }
 let saveTimer;
@@ -216,6 +217,7 @@ function finishSession(sess) {
   save();
   UI.recap = { sess: sess.id, items: recap };
   stopTimer();
+  celebrate(`Workout logged! 🔥 ${streakInfo().current}-day streak`);
   go('today', 'recap');
   syncNow();
 }
@@ -246,7 +248,7 @@ function go(tab, view = null, arg = null) {
 }
 function render() {
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === UI.tab));
-  const views = { today: renderToday, plans: renderPlans, history: renderHistory, settings: renderSettings };
+  const views = { today: renderToday, week: renderWeek, progress: renderProgress, plans: renderPlans, history: renderHistory, settings: renderSettings };
   $main.innerHTML = views[UI.tab]();
   renderSyncPill();
 }
@@ -496,6 +498,211 @@ function renderSettings() {
   </div>
   <button class="danger block" data-action="wipe">Erase all data on this phone</button>`;
 }
+// ───────────────────────── schedule, week & progress ─────────────────────────
+// S.schedule: one record per date { id: 'YYYY-MM-DD', date, items: [{ id, kind, title, detail, km, dayName }] }
+// kind: lift | run | test | race | rest | oncall. Lift days count as done when a workout is
+// finished that date; run/test/race days when you tick them (S.checks: { id: itemId, done }).
+const TRAIN = new Set(['lift', 'run', 'test', 'race']);
+const ICON = { lift: '🏋️', run: '🏃', test: '⏱️', race: '🏅', rest: '😴', oncall: '🏥' };
+const isoAdd = (iso, n) => { const [y, m, d] = iso.split('-').map(Number); return localDate(new Date(y, m - 1, d + n)); };
+const mondayOf = iso => { const [y, m, d] = iso.split('-').map(Number); const dt = new Date(y, m - 1, d); return isoAdd(iso, -((dt.getDay() + 6) % 7)); };
+const dayLabel = iso => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }); };
+const schedFor = iso => byId('schedule', iso);
+const isChecked = id => !!byId('checks', id)?.done;
+const liftDates = () => new Set(doneSessions().map(s => s.date));
+function itemDone(it, iso, lifts = liftDates()) {
+  if (it.kind === 'lift') return lifts.has(iso) || isChecked(it.id);
+  return isChecked(it.id);
+}
+// status of one date: done | partial | missed | rest | oncall | future | today | none
+function dayStatus(iso, today = localDate(), lifts = liftDates()) {
+  const rec = schedFor(iso);
+  const items = (rec?.items || []).filter(i => TRAIN.has(i.kind));
+  const done = items.filter(i => itemDone(i, iso, lifts)).length;
+  const extra = !items.length && lifts.has(iso);       // trained on an unscheduled day: still counts
+  if (extra) return 'done';
+  if (!rec) return iso > today ? 'future' : 'none';
+  if (!items.length) return rec.items.some(i => i.kind === 'oncall') ? 'oncall' : 'rest';
+  if (done === items.length) return 'done';
+  if (iso > today) return 'future';
+  if (iso === today) return done ? 'partial' : 'today';
+  return done ? 'partial' : 'missed';
+}
+function streakInfo() {
+  const today = localDate(), lifts = liftDates();
+  const dates = live(S.schedule).map(r => r.id).concat([...lifts]).sort();
+  if (!dates.length) return { current: 0, best: 0 };
+  let best = 0, run = 0;
+  for (let d = dates[0]; d <= today; d = isoAdd(d, 1)) {
+    const st = dayStatus(d, today, lifts);
+    if (st === 'done' || st === 'partial') { run++; best = Math.max(best, run); }
+    else if (st === 'missed') run = 0;
+    // rest, on-call, unscheduled days and today-not-yet-done keep the streak alive
+  }
+  return { current: run, best };
+}
+function weekSummary(mon, lifts = liftDates()) {
+  let planned = 0, done = 0, kmPlan = 0, kmDone = 0, liftsP = 0, liftsD = 0, runsP = 0, runsD = 0;
+  for (let i = 0; i < 7; i++) {
+    const iso = isoAdd(mon, i);
+    for (const it of schedFor(iso)?.items || []) {
+      if (!TRAIN.has(it.kind)) continue;
+      const ok = itemDone(it, iso, lifts);
+      planned++; if (ok) done++;
+      if (it.kind === 'lift') { liftsP++; if (ok) liftsD++; }
+      else { runsP++; if (ok) runsD++; kmPlan += it.km || 0; if (ok) kmDone += it.km || 0; }
+    }
+  }
+  return { planned, done, kmPlan, kmDone, liftsP, liftsD, runsP, runsD };
+}
+const fmtKm = v => (Math.round(v * 10) / 10).toString();
+
+function renderWeek() {
+  setTitle('Week');
+  const today = localDate(), lifts = liftDates();
+  const mon = isoAdd(mondayOf(today), 7 * UI.wk);
+  const w = weekSummary(mon, lifts);
+  const has = live(S.schedule).length > 0;
+  const days = [];
+  for (let i = 0; i < 7; i++) {
+    const iso = isoAdd(mon, i), rec = schedFor(iso);
+    const items = rec?.items || [];
+    const extraLift = !items.some(x => x.kind === 'lift') && lifts.has(iso);
+    days.push(`<div class="day ${iso === today ? 'today' : iso < today ? 'past' : ''}">
+      <div class="dh"><b>${esc(dayLabel(iso))}${iso === today ? ' · Today' : ''}</b>${statusBadge(dayStatus(iso, today, lifts))}</div>
+      ${items.length ? items.map(it => itemRow(it, iso, today, lifts)).join('') : (extraLift ? '' : '<p class="muted small" style="margin:2px 0">Nothing planned</p>')}
+      ${extraLift ? `<div class="item done"><div class="ic">🏋️</div><div><div class="t">Workout logged</div></div><div></div></div>` : ''}
+    </div>`);
+  }
+  return `
+    <div class="wk-tabs">
+      <button class="${UI.wk === -1 ? 'on' : ''}" data-action="wk" data-wk="-1">Last week</button>
+      <button class="${UI.wk === 0 ? 'on' : ''}" data-action="wk" data-wk="0">This week</button>
+      <button class="${UI.wk === 1 ? 'on' : ''}" data-action="wk" data-wk="1">Next week</button>
+    </div>
+    <p class="muted small" style="margin:4px 2px">${esc(dayLabel(mon))} – ${esc(dayLabel(isoAdd(mon, 6)))}</p>
+    ${has ? '' : '<div class="banner">No schedule yet. Ask Claude to send your plan — it arrives through Drive sync.</div>'}
+    <div class="stats">
+      <div class="stat"><b>${w.done}/${w.planned}</b><span>sessions</span></div>
+      <div class="stat"><b>${w.liftsD}/${w.liftsP}</b><span>lifts</span></div>
+      <div class="stat"><b>${fmtKm(w.kmDone)}/${fmtKm(w.kmPlan)}</b><span>km run</span></div>
+    </div>
+    ${w.planned ? `<div class="bar"><div style="width:${Math.round(100 * w.done / w.planned)}%"></div></div>` : ''}
+    ${days.join('')}`;
+}
+function statusBadge(st) {
+  return { done: '<span class="badge good">✓ Done</span>', partial: '<span class="badge good">Part done</span>',
+    missed: '<span class="badge warn">Missed</span>', oncall: '<span class="badge">On-call</span>', rest: '<span class="badge">Rest</span>',
+    today: '<span class="badge">To do</span>' }[st] || '';
+}
+function itemRow(it, iso, today, lifts) {
+  const ok = TRAIN.has(it.kind) && itemDone(it, iso, lifts);
+  const past = iso < today;
+  let ctl = '';
+  if (it.kind === 'lift') {
+    ctl = ok ? '<button class="chk on" disabled>✓</button>'
+      : iso === today ? `<button class="primary sm" data-action="start-named" data-name="${esc(it.dayName || '')}">Start</button>`
+      : `<button class="chk ${past ? 'miss' : ''}" data-action="toggle-check" data-id="${esc(it.id)}" data-kind="lift">${past ? '✕' : ''}</button>`;
+  } else if (TRAIN.has(it.kind)) {
+    ctl = `<button class="chk ${ok ? 'on' : past ? 'miss' : ''}" data-action="toggle-check" data-id="${esc(it.id)}" data-kind="run">${ok ? '✓' : past ? '✕' : ''}</button>`;
+  }
+  return `<div class="item ${ok ? 'done' : ''}"><div class="ic">${ICON[it.kind] || '•'}</div>
+    <div class="grow"><div class="t">${esc(it.title)}${it.km ? ` · ${fmtKm(it.km)} km` : ''}</div>${it.detail ? `<div class="dt">${esc(it.detail)}</div>` : ''}</div>
+    <div>${ctl}</div></div>`;
+}
+
+function renderProgress() {
+  setTitle('Progress');
+  const today = localDate(), lifts = liftDates();
+  const { current, best } = streakInfo();
+  const startMon = isoAdd(mondayOf(today), -7 * 7);           // last 8 weeks incl. this one
+  let rows = '', done = 0, due = 0, missed = 0;
+  for (let w = 0; w < 9; w++) {
+    const mon = isoAdd(startMon, 7 * w);
+    rows += `<div class="wl">${+mon.slice(8)}/${+mon.slice(5, 7)}</div>`;
+    for (let i = 0; i < 7; i++) {
+      const iso = isoAdd(mon, i), st = dayStatus(iso, today, lifts);
+      if (iso <= today) { if (st === 'done' || st === 'partial') done++; if (st === 'missed') missed++; if (['done', 'partial', 'missed'].includes(st)) due++; }
+      const mark = { done: '✓', partial: '½', missed: '✕', oncall: '🏥', today: '•' }[st] || '';
+      rows += `<div class="cell ${st === 'today' ? 'future' : st} ${iso === today ? 'today' : ''}" title="${iso}">${mark}</div>`;
+    }
+  }
+  const pct = due ? Math.round(100 * done / due) : 0;
+  const tw = weekSummary(mondayOf(today), lifts);
+  const allTime = (() => { let km = 0, runs = 0; for (const r of live(S.schedule)) for (const it of r.items || []) if (it.kind !== 'lift' && TRAIN.has(it.kind) && isChecked(it.id)) { km += it.km || 0; runs++; } return { km, runs }; })();
+  const liftCount = doneSessions().length;
+  const msg = current >= 14 ? 'Unstoppable. Keep the chain alive. ⛓️' : current >= 7 ? 'A full week unbroken — this is who you are now.'
+    : current >= 3 ? 'Momentum is building. Don\'t break the chain!' : current >= 1 ? 'Good start. Show up again next session.' : 'Every streak starts with one session. Today counts.';
+  const badges = [
+    ['🌱', 'First session', liftCount + allTime.runs >= 1], ['🔥', '3 streak', best >= 3], ['⚡', '7 streak', best >= 7], ['🏆', '14 streak', best >= 14],
+    ['💯', 'Perfect week', perfectWeek()], ['🏃', '25 km run', allTime.km >= 25], ['🚀', '100 km run', allTime.km >= 100], ['🏋️', '20 lifts', liftCount >= 20],
+  ];
+  return `
+    <div class="card hero">
+      <div class="flame">${current ? '🔥' : '🌑'}</div>
+      <div class="big">${current}</div>
+      <div class="cap">session streak · best ${best}</div>
+      <div class="msg">${esc(msg)}</div>
+    </div>
+    <div class="card">
+      <div class="row between"><h3>This week</h3><span class="muted small">${tw.done}/${tw.planned} sessions</span></div>
+      <div class="bar" style="margin-top:8px"><div style="width:${tw.planned ? Math.round(100 * tw.done / tw.planned) : 0}%"></div></div>
+      <p class="muted small" style="margin:8px 0 0">${tw.planned - tw.done > 0 ? `${tw.planned - tw.done} to go — ${fmtKm(tw.kmPlan - tw.kmDone)} km of running left.` : tw.planned ? 'Week complete! 💯' : 'Nothing scheduled this week.'}</p>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>${pct}%</b><span>hit rate (9 wk)</span></div>
+      <div class="stat"><b>${done}</b><span>days achieved</span></div>
+      <div class="stat"><b>${missed}</b><span>days skipped</span></div>
+    </div>
+    <div class="card">
+      <h3>Last 9 weeks</h3>
+      <div class="heat" style="margin-top:8px">
+        <div></div>${['M', 'T', 'W', 'T', 'F', 'S', 'S'].map(x => `<div class="h">${x}</div>`).join('')}
+        ${rows}
+      </div>
+      <div class="legend"><span><i style="background:var(--good)"></i>Done</span><span><i style="background:#2f6f52"></i>Part</span>
+        <span><i style="background:#4a1f22"></i>Skipped</span><span><i style="background:#1e222b"></i>Rest</span><span><i style="background:#2a2440"></i>On-call</span></div>
+    </div>
+    <div class="card">
+      <h3>Badges</h3>
+      <div class="badges" style="margin-top:8px">${badges.map(([e, t, got]) => `<div class="bdg ${got ? 'got' : ''}"><span class="e">${e}</span>${esc(t)}</div>`).join('')}</div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>${liftCount}</b><span>lifts logged</span></div>
+      <div class="stat"><b>${allTime.runs}</b><span>runs done</span></div>
+      <div class="stat"><b>${fmtKm(allTime.km)}</b><span>km run</span></div>
+    </div>`;
+}
+function perfectWeek() {
+  const today = localDate(), lifts = liftDates();
+  const first = live(S.schedule).map(r => r.id).sort()[0];
+  if (!first) return false;
+  for (let mon = mondayOf(first); isoAdd(mon, 6) <= today; mon = isoAdd(mon, 7)) {
+    const w = weekSummary(mon, lifts); if (w.planned >= 3 && w.done === w.planned) return true;
+  }
+  return false;
+}
+function celebrate(text) {
+  const fx = document.getElementById('fx'); if (!fx) return;
+  const em = ['🔥', '💪', '⭐', '🎉', '✨', '🏃', '🏋️'];
+  for (let i = 0; i < 26; i++) {
+    const s = document.createElement('span');
+    s.textContent = em[i % em.length];
+    s.style.left = '50%'; s.style.top = '45%';
+    const a = Math.random() * Math.PI * 2, r = 120 + Math.random() * 160;
+    s.style.setProperty('--dx', `${Math.cos(a) * r}px`); s.style.setProperty('--dy', `${Math.sin(a) * r - 60}px`);
+    s.style.setProperty('--r', `${(Math.random() - .5) * 120}deg`);
+    s.style.animationDelay = `${Math.random() * 120}ms`;
+    fx.appendChild(s); setTimeout(() => s.remove(), 1400);
+  }
+  if (text) {
+    document.getElementById('toast')?.remove();
+    const t = document.createElement('div'); t.id = 'toast'; t.textContent = text; document.body.appendChild(t);
+    setTimeout(() => t.remove(), 2600);
+  }
+  navigator.vibrate?.(30);
+}
+
 function setTitle(t) { document.getElementById('title').textContent = t; }
 
 // ───────────────────────── templates ─────────────────────────
@@ -541,7 +748,8 @@ function mergeColl(a = [], b = []) {
 function mergeState(a, b) {
   if (!validState(b)) return a;
   return { exercises: mergeColl(a.exercises, b.exercises), plans: mergeColl(a.plans, b.plans),
-    targets: mergeColl(a.targets, b.targets), sessions: mergeColl(a.sessions, b.sessions) };
+    targets: mergeColl(a.targets, b.targets), sessions: mergeColl(a.sessions, b.sessions),
+    schedule: mergeColl(a.schedule, b.schedule), checks: mergeColl(a.checks, b.checks) };
 }
 async function callScript(body) {
   const r = await fetch(CFG.syncUrl, { method: 'POST', body: JSON.stringify({ key: CFG.syncKey, ...body }), redirect: 'follow' });
@@ -653,6 +861,22 @@ $main.addEventListener('click', async e => {
     case 'discard': if (confirm('Discard this workout? Nothing from it will be saved.')) { del('sessions', sess.id); save(); stopTimer(); go('today'); } break;
     case 'recap-done': UI.recap = null; go('today'); break;
 
+    // week & progress
+    case 'wk': UI.wk = +d.wk; render(); break;
+    case 'toggle-check': {
+      const was = isChecked(d.id);
+      put('checks', { id: d.id, done: !was });
+      save(); render();
+      if (!was) celebrate(d.kind === 'run' ? `Run done! 🏃 ${streakInfo().current}-day streak` : `Done! 🔥 ${streakInfo().current}-day streak`);
+      break;
+    }
+    case 'start-named': {
+      const p = activePlan(); const day = p && p.days.find(x => x.name === d.name);
+      if (!day) { alert(`No day called "${d.name}" in your active plan.`); return; }
+      if (activeSession()) { go('today'); return; }
+      startSession(p, day); break;
+    }
+
     // plans
     case 'new-plan': {
       const name = prompt('Plan name', 'My plan'); if (!name) return;
@@ -744,6 +968,8 @@ $main.addEventListener('click', async e => {
   }
 });
 document.getElementById('syncPill').onclick = () => syncNow();
+// Block pinch-zoom gestures (iOS Safari); double-tap zoom is turned off in CSS (touch-action).
+['gesturestart', 'gesturechange'].forEach(ev => document.addEventListener(ev, e => e.preventDefault(), { passive: false }));
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
 window.addEventListener('online', () => syncNow());
 

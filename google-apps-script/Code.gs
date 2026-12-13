@@ -104,8 +104,9 @@ function applyInbox_(folder) {
     try {
       var d = JSON.parse(found[i].getBlob().getDataAsString());
       if (!d || !Array.isArray(d.exercises) || !Array.isArray(d.plans) || !Array.isArray(d.targets) || !Array.isArray(d.sessions)) throw new Error('not a Lift file');
-      data = { exercises: mergeColl_(data.exercises, d.exercises), plans: mergeColl_(data.plans, d.plans),
-               targets: mergeColl_(data.targets, d.targets), sessions: mergeColl_(data.sessions, d.sessions) };
+      // (schedule and checks are optional)
+      // merge every collection the file carries (exercises, plans, targets, sessions, schedule, checks…)
+      Object.keys(d).forEach(function (k) { if (Array.isArray(d[k])) data[k] = mergeColl_(data[k], d[k]); });
       found[i].setTrashed(true);
       changed = true;
     } catch (err) {
