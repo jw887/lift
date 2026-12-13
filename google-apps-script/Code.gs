@@ -59,6 +59,8 @@ function doPost(e) {
   try {
     var folder = getFolder_();
     if (req.action === 'pull') {
+      var merged = applyInbox_(folder);
+      if (merged) return json_({ ok: true, data: merged });
       var f = findFile_(folder, FILE_NAME);
       return json_({ ok: true, data: f ? JSON.parse(f.getBlob().getDataAsString()) : null });
     }
@@ -78,6 +80,51 @@ function doPost(e) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// ── inbox: plans dropped into "Lift Sync/inbox" by you or Claude ───────────
+// Any .json file there that looks like a Lift backup ({exercises, plans,
+// targets, sessions}, each record with id + u) is merged into lift-data.json on
+// the next pull, newest `u` wins, the same rule the app uses. A merged file is
+// moved to the trash; a file that can't be read is renamed "FAILED-…" and left.
+function applyInbox_(folder) {
+  var it = folder.getFoldersByName('inbox');
+  if (!it.hasNext()) return null;
+  var inbox = it.next(), files = inbox.getFiles(), found = [];
+  while (files.hasNext()) {
+    var f = files.next();
+    if (!f.isTrashed() && /\.json$/i.test(f.getName()) && f.getName().indexOf('FAILED-') !== 0) found.push(f);
+  }
+  if (!found.length) return null;
+  var cur = findFile_(folder, FILE_NAME);
+  var data = cur ? JSON.parse(cur.getBlob().getDataAsString()) : { exercises: [], plans: [], targets: [], sessions: [] };
+  var changed = false;
+  found.sort(function (a, b) { return a.getName() < b.getName() ? -1 : 1; });
+  for (var i = 0; i < found.length; i++) {
+    try {
+      var d = JSON.parse(found[i].getBlob().getDataAsString());
+      if (!d || !Array.isArray(d.exercises) || !Array.isArray(d.plans) || !Array.isArray(d.targets) || !Array.isArray(d.sessions)) throw new Error('not a Lift file');
+      data = { exercises: mergeColl_(data.exercises, d.exercises), plans: mergeColl_(data.plans, d.plans),
+               targets: mergeColl_(data.targets, d.targets), sessions: mergeColl_(data.sessions, d.sessions) };
+      found[i].setTrashed(true);
+      changed = true;
+    } catch (err) {
+      found[i].setName('FAILED-' + found[i].getName());
+    }
+  }
+  if (!changed) return null;
+  writeFile_(folder, FILE_NAME, JSON.stringify(data));
+  return data;
+}
+function mergeColl_(a, b) {
+  var m = {}, order = [];
+  (a || []).concat(b || []).forEach(function (r) {
+    if (!r || r.id == null) return;
+    var c = m[r.id];
+    if (!c) order.push(r.id);
+    if (!c || (r.u || 0) > (c.u || 0)) m[r.id] = r;
+  });
+  return order.map(function (id) { return m[id]; });
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────

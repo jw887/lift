@@ -45,6 +45,8 @@ After that, Lift syncs automatically when you open it, a few seconds after you m
 
 **New phone, or data lost:** install the app (step 2), enter the same URL and key, and it will merge your Drive copy back in. *Settings → Replace this phone's data with the Drive copy* does a full restore.
 
+**Inbox (plans from Claude or another device):** make a folder called `inbox` inside "Lift Sync". Any Lift backup `.json` dropped there is merged into your data the next time the app syncs (newest change wins, the same rule the app uses), then moved to the trash. A file that can't be read is renamed `FAILED-…` and left alone.
+
 **If you edit Code.gs later:** use **Deploy → Manage deployments → Edit → Version: New version**, so the same URL keeps working.
 
 ---
