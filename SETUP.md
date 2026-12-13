@@ -47,6 +47,8 @@ After that, Lift syncs automatically when you open it, a few seconds after you m
 
 **Inbox (plans from Claude or another device):** make a folder called `inbox` inside "Lift Sync". Any Lift backup `.json` dropped there is merged into your data the next time the app syncs (newest change wins, the same rule the app uses), then moved to the trash. A file that can't be read is renamed `FAILED-…` and left alone.
 
+**Garmin runs (optional):** in the script's Project Settings → Script properties, add `GARMIN_PERSONAL_API_KEY` (from connect.garmin.com → Personal API token), then run `connectGarmin` once. New runs arrive in Lift every hour, ticked against your plan, with pace, HR and cadence.
+
 **If you edit Code.gs later:** use **Deploy → Manage deployments → Edit → Version: New version**, so the same URL keeps working.
 
 ---
