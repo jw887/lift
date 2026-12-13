@@ -3,8 +3,9 @@
 // Drive through a Google Apps Script web app (see google-apps-script/Code.gs).
 import { nextExerciseTargets, setPerformance, deloadAdvice, estimateOneRepMax } from './algorithm.js';
 import { LIBRARY } from './library.js';
+import { EX_GUIDE, restFor, runGuide, LIFT_WARMUP } from './guide.js';
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const LB = 2.20462;
 const $main = document.getElementById('main');
 
@@ -40,7 +41,7 @@ async function kvSet(k, v) {
 //              deleted records stay as tombstones { id, deleted: true, u } so deletes sync.
 // CFG (this device only): unit, rest, syncUrl, syncKey, lastSync, syncState, syncMsg
 let S, CFG;
-const UI = { tab: 'today', view: null, arg: null, filter: 'all', q: '', recap: null, wk: 0 };
+const UI = { tab: 'today', view: null, arg: null, filter: 'all', q: '', recap: null, wk: 0, open: {} };
 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
@@ -253,6 +254,49 @@ function render() {
   renderSyncPill();
 }
 
+// ───────────────────────── tap-to-expand guides ─────────────────────────
+const isOpen = k => !!UI.open[k];
+const chev = k => `<span class="chev">${isOpen(k) ? '▴' : '▾'}</span>`;
+function exCue(ex) {
+  const g = EX_GUIDE[ex.name];
+  return g ? `<ol class="cue">${g.map(l => `<li>${esc(l)}</li>`).join('')}</ol>`
+    : '<p class="muted small" style="margin:4px 0">No how-to for this custom exercise yet.</p>';
+}
+function exTargetLine(plan, item, ex) {
+  const n = item.sets, tg = getTargets(plan.id, item.exId) || [];
+  const sets = Array.from({ length: n }, (_, i) => tg[i] || tg.at(-1) || null);
+  if (ex.equip === 'bodyweight') return `${n} sets × ${sets[0]?.reps ?? ex.repMin} reps`;
+  if (!sets[0] || sets[0].weight == null)
+    return `${n} sets × ${ex.repMin}–${ex.repMax} reps · first time: pick a weight you can lift ${ex.repMin} times with 2 reps left`;
+  const txt = sets.map(t => fmtSet(t, ex));
+  return new Set(txt).size === 1 ? `${n} sets × ${txt[0]}` : txt.join(' · ');
+}
+// Full breakdown of one plan day: warm-up, then each exercise with today's targets, rest and form cues.
+function dayBreakdown(plan, day) {
+  if (!day.items.length) return '<p class="muted small">No exercises in this day yet.</p>';
+  return `<div class="expand">
+    <div class="sub">Warm-up</div><ol class="cue">${LIFT_WARMUP.map(l => `<li>${esc(l)}</li>`).join('')}</ol>
+    ${day.items.map((item, i) => {
+      const ex = getEx(item.exId); if (!ex) return '';
+      return `<div class="exg"><div class="row between"><b>${i + 1}. ${esc(ex.name)}</b><span class="muted small">rest ${restFor(ex)}</span></div>
+        <div class="tgt">${esc(exTargetLine(plan, item, ex))}</div>${exCue(ex)}</div>`;
+    }).join('')}
+    <p class="muted small" style="margin:6px 0 0">Log every set in the app — the next session's weights are set from what you actually did.</p></div>`;
+}
+function liftDetail(it) {
+  const p = activePlan(), day = p && p.days.find(x => x.name === it.dayName);
+  if (!day) return `<div class="expand"><p class="muted small">No day called "${esc(it.dayName || it.title)}" in your active plan.</p></div>`;
+  return dayBreakdown(p, day);
+}
+function runDetail(it) {
+  const g = runGuide(it), pc = byId('paces', 'current'), pace = g.pace && pc?.[g.pace];
+  return `<div class="expand">
+    <div class="sub">${esc(g.name)}${it.km ? ` · ${fmtKm(it.km)} km` : ''}${pace ? ` · target ${esc(pace)}` : ''}</div>
+    ${it.detail ? `<p class="small" style="margin:4px 0">${esc(it.detail)}</p>` : ''}
+    <ol class="cue">${g.steps.map(l => `<li>${esc(l)}</li>`).join('')}</ol>
+    <p class="muted small" style="margin:6px 0 0">Record it on your Garmin — it lands here after the watch syncs.</p></div>`;
+}
+
 function renderToday() {
   if (UI.view === 'recap' && UI.recap) return renderRecap();
   const sess = activeSession();
@@ -275,7 +319,8 @@ function renderToday() {
       const lastDone = doneSessions().find(s => s.planId === plan.id && s.dayId === d.id);
       return `<div class="card">
         <div class="row between"><h3>${esc(d.name)}</h3>${d === next ? '<span class="badge">Up next</span>' : ''}</div>
-        <p class="muted small">${d.items.map(i => esc(getEx(i.exId)?.name || '?')).join(' · ') || 'No exercises'}</p>
+        <div class="tap" data-action="toggle-open" data-key="day:${d.id}"><p class="muted small" style="margin:4px 0">${d.items.map(i => esc(getEx(i.exId)?.name || '?')).join(' · ') || 'No exercises'} ${chev('day:' + d.id)}</p></div>
+        ${isOpen('day:' + d.id) ? dayBreakdown(plan, d) : ''}
         <div class="row between"><span class="muted small">${lastDone ? 'Last: ' + fmtDate(lastDone.date) : 'Not done yet'}</span>
         <button class="${d === next ? 'primary' : ''}" data-action="start" data-day="${d.id}" ${d.items.length ? '' : 'disabled'}>Start</button></div>
       </div>`;
@@ -292,7 +337,8 @@ function renderSession(sess) {
     const prev = priorSessions(sess.planId, e.exId, sess)[0]?.entries.find(x => x.exId === e.exId);
     const prevTxt = prev ? prev.sets.filter(s => s.done).map(s => fmtSet({ weight: s.weight, reps: s.reps }, ex)).join(', ') : '';
     return `<div class="card">
-      <div class="row between"><h3>${esc(e.name)}</h3><span class="badge">${ex.repMin}–${ex.repMax} reps</span></div>
+      <div class="row between"><h3>${esc(e.name)}</h3><span class="row"><button class="ghost sm" data-action="toggle-open" data-key="how:${ei}">How ${chev('how:' + ei)}</button><span class="badge">${ex.repMin}–${ex.repMax} reps</span></span></div>
+      ${isOpen('how:' + ei) ? `<div class="expand">${exCue(ex)}<p class="muted small" style="margin:4px 0 0">Rest ${restFor(ex)} between sets.</p></div>` : ''}
       ${prevTxt ? `<p class="muted small" style="margin:4px 0 0">Last time: ${prevTxt}</p>` : ''}
       ${e.sets.map((s, si) => {
         const g = s.done ? setPerformance(s.t.reps, s.reps) : null;
@@ -605,7 +651,7 @@ function comingUp() {
     for (const it of schedFor(iso)?.items || []) {
       if (rows.length >= 4) break;
       if (it.kind === 'rest') continue;
-      rows.push(itemRow({ ...it, detail: '' }, iso, today, lifts).replace('<div class="t">', `<div class="t"><span class="muted small">${i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : esc(dayLabel(iso))} · </span>`));
+      rows.push(itemRow(it, iso, today, lifts, true).replace('<div class="t">', `<div class="t"><span class="muted small">${i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : esc(dayLabel(iso))} · </span>`));
     }
   }
   if (!rows.length) return '';
@@ -694,7 +740,7 @@ function statusBadge(st) {
     missed: '<span class="badge warn">Missed</span>', oncall: '<span class="badge">On-call</span>', rest: '<span class="badge">Rest</span>',
     today: '<span class="badge">To do</span>' }[st] || '';
 }
-function itemRow(it, iso, today, lifts) {
+function itemRow(it, iso, today, lifts, compact = false) {
   const ok = TRAIN.has(it.kind) && itemDone(it, iso, lifts);
   const past = iso < today;
   let ctl = '';
@@ -707,9 +753,12 @@ function itemRow(it, iso, today, lifts) {
     ctl = `<button class="chk ${ok ? 'on' : past ? 'miss' : ''}" ${attrs}>${ok ? '✓' : past ? '✕' : ''}</button>`;
   }
   const act = byId('checks', it.id)?.actual, run = act && byId('runs', act);
+  const key = `it:${it.id}:${iso}`, canOpen = it.kind === 'lift' || TRAIN.has(it.kind);
+  const open = canOpen && isOpen(key);
   return `<div class="item ${ok ? 'done' : ''}"><div class="ic">${ICON[it.kind] || '•'}</div>
-    <div class="grow"><div class="t">${esc(it.title)}${it.km ? ` · ${fmtKm(it.km)} km` : ''}</div>${it.detail ? `<div class="dt">${esc(it.detail)}</div>` : ''}${run && ok ? `<div class="actual">⌚ ${esc(runLine(run))}</div>` : ''}</div>
-    <div>${ctl}</div></div>`;
+    <div class="grow ${canOpen ? 'tap' : ''}" ${canOpen ? `data-action="toggle-open" data-key="${esc(key)}"` : ''}><div class="t">${esc(it.title)}${it.km ? ` · ${fmtKm(it.km)} km` : ''}${canOpen ? ' ' + chev(key) : ''}</div>${it.detail && !compact && !open ? `<div class="dt">${esc(it.detail)}</div>` : ''}${run && ok ? `<div class="actual">⌚ ${esc(runLine(run))}</div>` : ''}</div>
+    <div>${ctl}</div>
+    ${open ? `<div class="full">${it.kind === 'lift' ? liftDetail(it) : runDetail(it)}</div>` : ''}</div>`;
 }
 
 function renderProgress() {
@@ -941,6 +990,7 @@ $main.addEventListener('click', async e => {
   const sess = activeSession();
   const plan = curPlan();
   switch (a) {
+    case 'toggle-open': UI.open[d.key] = !UI.open[d.key]; render(); return;
     // workout
     case 'start': {
       const p = activePlan(); startSession(p, p.days.find(x => x.id === d.day)); break;
